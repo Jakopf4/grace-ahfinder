@@ -48,3 +48,10 @@ find_package_handle_standard_args(SCALAPACK
   REQUIRED_VARS SCALAPACK_LIBRARY
   )
 set(SCALAPACK_LIBRARIES ${SCALAPACK_LIBRARY})
+# FindKadath links ScaLAPACK::ScaLAPACK, which this module never defined
+# (same gap as OpenBLAS::OpenBLAS in FindOpenBLAS.cmake).
+if(SCALAPACK_FOUND AND NOT TARGET ScaLAPACK::ScaLAPACK)
+  add_library(ScaLAPACK::ScaLAPACK UNKNOWN IMPORTED)
+  set_target_properties(ScaLAPACK::ScaLAPACK PROPERTIES
+    IMPORTED_LOCATION "${SCALAPACK_LIBRARY}")
+endif()

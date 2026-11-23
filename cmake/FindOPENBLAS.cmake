@@ -63,3 +63,10 @@ MARK_AS_ADVANCED(
     OpenBLAS_LIB
     OpenBLAS
 )
+# FindKadath links OpenBLAS::OpenBLAS, which this module never defined, so a
+# non-MKL, non-Cray build (e.g. macOS/Homebrew) failed at generate time.
+IF (OpenBLAS_FOUND AND NOT TARGET OpenBLAS::OpenBLAS)
+  ADD_LIBRARY(OpenBLAS::OpenBLAS UNKNOWN IMPORTED)
+  SET_TARGET_PROPERTIES(OpenBLAS::OpenBLAS PROPERTIES
+    IMPORTED_LOCATION "${OpenBLAS_LIB}")
+ENDIF ()
