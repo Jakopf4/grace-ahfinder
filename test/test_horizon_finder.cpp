@@ -25,6 +25,8 @@
 #include <grace/geometry/horizon_finder.hh>
 #include <grace/physics/analytic_geometry.hh>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -351,6 +353,79 @@ TEST_CASE("A growing residual is diagnosed as divergence, not as a stall",
     INFO("status " << to_string(r.status) << ", residual " << r.residual);
     REQUIRE_FALSE(r.found);
     REQUIRE(r.status == horizon_status_t::diverged);
+}
+
+TEST_CASE("A two-cycle across a step in the data stalls instead of running out",
+          "[horizon_finder]") {
+    // Interpolated data jumps where the refinement level changes. When the
+    // jump sits where the root should be, Theta has no zero and Newton bounces
+    // across the step indefinitely. Either side of the bounce is as good a
+    // horizon as the data allows, so the solve must stall and return the
+    // better one. Judged against the previous iterate it never stalled -- each
+    // downswing looked like progress -- and ran to max_iterations.
+    //
+    // The step is built into analytic Schwarzschild. Adding alpha * gamma_ij to
+    // K_ij shifts Theta = D_i s^i + K_ss - K by exactly -2 alpha on any
+    // surface. Inside r = 2M alpha = +A pushes Theta below zero; outside,
+    // alpha = -(A + B (r - 2M)) lifts it above zero and steepens it. Theta then
+    // jumps from negative to positive at r = 2M with no root in between, and
+    // the different slopes make the two sides of the cycle differ by ~4x, as
+    // they did on the grid. (With equal slopes both sides would have the same
+    // residual, and even comparing against the previous iterate would stall.)
+    kerr_schild_geometry_t ks(1.0, 0.0);
+    double const rs = 2.0, A = 1e-5, B = 0.5;
+
+    geometry_provider_t stepped =
+        [ks, rs, A, B](std::vector<std::array<double,3>> const& pts,
+                       std::vector<adm_point_t>& out) {
+            out = ks.at(pts);
+            for (std::size_t p = 0; p < pts.size(); ++p) {
+                double const r = std::sqrt(pts[p][0]*pts[p][0]
+                                         + pts[p][1]*pts[p][1]
+                                         + pts[p][2]*pts[p][2]);
+                double const alpha = (r < rs) ? A : -(A + B * (r - rs));
+                for (int a = 0; a < ADM_NSYM; ++a)
+                    out[p].K[a] += alpha * out[p].g[a];
+                out[p].K_trace += 3.0 * alpha;
+            }
+            return true;
+        };
+
+    // With two non-improving iterations allowed the solve stops on a
+    // downswing; with three it stops on an upswing, on the worse side, and
+    // only returning the best iterate puts the answer back inside.
+    for (int max_stall : {2, 3}) {
+        strahlkoerper_t s(4, {0.0, 0.0, 0.0}, 2.1);
+
+        horizon_config_t cfg;
+        cfg.tolerance            = 1e-12;   // unreachable: Theta has no zero
+        cfg.max_iterations       = 60;
+        cfg.max_stall_iterations = max_stall;
+
+        auto const r = find_horizon(s, stepped, cfg);
+
+        INFO("max_stall_iterations " << max_stall << ": status "
+             << to_string(r.status) << " after " << r.iterations
+             << " iterations, residual " << r.residual
+             << ", mean radius " << r.mean_radius);
+        REQUIRE(r.status == horizon_status_t::stalled);
+        REQUIRE(r.found);
+        REQUIRE(r.iterations < 20);
+
+        // The better side is the inside one, where Theta is shallower: the
+        // residual there is the slope times the distance between the two
+        // one-sided roots, and the slope is ~4x smaller.
+        REQUIRE(r.mean_radius < rs);
+
+        // What is reported describes the surface that is returned.
+        std::vector<adm_point_t>        g;
+        std::vector<expansion_result_t> th;
+        REQUIRE(stepped(s.collocation_points(), g));
+        detail::expansion_field(s, g, th);
+        double max_abs = 0.0;
+        for (auto const& t : th) max_abs = std::max(max_abs, std::abs(t.theta_out));
+        REQUIRE_THAT(max_abs, Catch::Matchers::WithinRel(r.residual, 1e-12));
+    }
 }
 
 //---------------------------------------------------------------------------

@@ -12,6 +12,17 @@
 # Note the Gauss-Legendre theta grid puts a node exactly on the equator whenever
 # l_max is even, so the z = 0 plane itself is exercised on every solve.
 #
+# `initial_refinement_level` is one LOWER than on the full domain, and that is
+# what keeps the resolution the same. The trees here are 8 wide (the z extent)
+# rather than 16, so every level is twice as fine: at level 2 this grid had
+# dx = 0.0625 in the box and four times the blocks of the full one. At level 1
+# it has exactly half the full grid's blocks, and the solve reproduces the
+# full-domain residual floor (2.668e-4 at l_max 6) to all printed digits --
+# which is the sharpest available check that the fold is exact.
+#
+# Four ghost zones and the coarse/fine boundary at |x| = 2: see the notes in
+# kerr_schild_horizon.yaml.
+#
 # Original description follows.
 #
 # Schwarzschild in Cartesian Kerr-Schild coordinates, refined around the hole.
@@ -52,8 +63,8 @@ amr: {
     z: true
   },
 
-  n_ghostzones: 2,
-  initial_refinement_level: 2,
+  n_ghostzones: 4,
+  initial_refinement_level: 1,
   max_refinement_level: 6,
   regrid_every: -1,
   regrid_at_postinitial: false,

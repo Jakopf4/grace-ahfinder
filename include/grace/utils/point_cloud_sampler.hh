@@ -100,14 +100,43 @@ struct point_sample_t {
  */
 class point_cloud_sampler_t {
 public:
+    /// Polynomial degree of the Hessian (smooth Lagrange) path unless the
+    /// caller picks one: 4 or 6.
+    ///
+    /// 6 by default. On Kerr-Schild with the horizon inside one refinement
+    /// level it cuts the interpolation error ~25x against 4, and max|Theta| at
+    /// convergence ~30x (5e-5 -> 1.5e-6 at dx = M/8), for ~2.3x the cost per
+    /// sample and +5-20% per warm-started horizon find. The sphere
+    /// interpolators keep LAGRANGE_INTERP_ORDER = 4; this is separate.
+    static constexpr int default_hessian_order = 6;
+
+    /// Ghost cells the Hessian path of degree `order` (4 or 6) needs to be
+    /// continuous everywhere: 3 for order 4, 4 for order 6.
+    static constexpr int smooth_ghost_width(int order) {
+        return order == 6
+            ? grid_interpolator_t<poly_kind::lagrange_smooth, 6>::smooth_ghost_width
+            : grid_interpolator_t<poly_kind::lagrange_smooth, 4>::smooth_ghost_width;
+    }
+
     /**
-     * @param valid_gz Number of ghost cells the interpolation stencil may
-     *                 reach into. Must not exceed the driver's ghost width.
+     * @param valid_gz      Number of ghost cells the interpolation stencil may
+     *                      reach into. Must not exceed the driver's ghost width.
+     * @param hessian_order Polynomial degree of the Hessian path, 4 or 6.
      */
-    explicit point_cloud_sampler_t(int valid_gz = 1)
+    explicit point_cloud_sampler_t(int valid_gz = 1,
+                                   int hessian_order = default_hessian_order)
         : _interp(valid_gz)
-        , _interp_lag(valid_gz)
-    {}
+        , _interp_lag4(valid_gz)
+        , _interp_lag6(valid_gz)
+        , _hessian_order(hessian_order)
+    {
+        ASSERT(hessian_order == 4 || hessian_order == 6,
+               "point_cloud_sampler_t: the Hessian interpolation order must be "
+               "4 or 6, got " << hessian_order << ".");
+    }
+
+    /// Polynomial degree of the Hessian path.
+    int hessian_order() const { return _hessian_order; }
 
     /**
      * @brief Sample `var_idx` at `xyz`.
@@ -123,7 +152,16 @@ public:
      * leave the second derivative inconsistent with the first, which the
      * intrinsic-curvature algebra downstream would turn into a spurious
      * curvature. The Lagrange path is also more accurate on values and
-     * gradients; it pays for that with a 5^3 rather than 4^3 stencil.
+     * gradients.
+     *
+     * It is the *smooth* Lagrange variant (poly_kind::lagrange_smooth): value,
+     * gradient and Hessian are continuous across cell faces, which a Newton
+     * solve on the sampled data needs -- a residual that jumps at a face can
+     * step over its root. It pays for that with a (hessian_order + 2)^3
+     * stencil (8^3 at order 6, 6^3 at order 4) and needs
+     * `smooth_ghost_width(hessian_order)` valid ghost cells to be smooth
+     * everywhere; with fewer it is still exact to the same order but jumps
+     * near block faces.
      *
      * Collective: must be called on every rank with identical `xyz` and
      * `var_idx`, because the reduction that assembles the global result is.
@@ -142,7 +180,9 @@ public:
 
 private:
     grid_interpolator_t<poly_kind::hermite, 3>              _interp;
-    grid_interpolator_t<poly_kind::lagrange, LAGRANGE_INTERP_ORDER> _interp_lag;
+    grid_interpolator_t<poly_kind::lagrange_smooth, 4>      _interp_lag4;
+    grid_interpolator_t<poly_kind::lagrange_smooth, 6>      _interp_lag6;
+    int _hessian_order;
 };
 
 }  // namespace grace

@@ -116,9 +116,13 @@ point_sample_t point_cloud_sampler_t::sample(
         Kokkos::View<double***, default_space> hess_d("pcs_hess", 0, 0, 0);
 
         if (want_hessian) {
-            _interp_lag.compute_weights(points, hit_points, cells);
-            _interp_lag.interpolate_with_hessian(data, var_idx,
-                                                 vals_d, grad_d, hess_d);
+            auto run = [&](auto& interp) {
+                interp.compute_weights(points, hit_points, cells);
+                interp.interpolate_with_hessian(data, var_idx,
+                                                vals_d, grad_d, hess_d);
+            };
+            if (_hessian_order == 6) run(_interp_lag6);
+            else                     run(_interp_lag4);
         } else {
             _interp.compute_weights(points, hit_points, cells);
             _interp.interpolate_with_grad(data, var_idx, vals_d, grad_d, want_grad);

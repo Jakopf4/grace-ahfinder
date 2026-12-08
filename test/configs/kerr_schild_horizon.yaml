@@ -16,6 +16,17 @@
 # the recovered radius to a few percent -- the analytic-geometry test is what
 # verifies the solver itself.
 #
+# The level-4 region this produces is |x| <= 2 (a level-3 block straddling
+# 2.5 is not refined), so the horizon lies right on a coarse/fine boundary.
+# The interpolated data jumps there whatever the stencil; a horizon solve can
+# two-cycle if its root lands on it. Widening the box to |x| < 3 moves the
+# boundary off the horizon but costs ~5x the memory.
+#
+# Four ghost zones, as in production: the horizon finder samples with the
+# smooth Lagrange interpolant using all of them, and needs all four at the
+# default apparent_horizon.interpolation_order = 6 (three at 4) to be
+# continuous across block faces (the count must also be even).
+#
 # Note the boxes must be given as a `fmr_boxes` sequence.  Individually-named
 # `fmr_box_N` keys parse without complaint but are never read, leaving the
 # sequence empty (see src/amr/forest.cpp:171 and parameters/amr.yaml).
@@ -30,7 +41,7 @@ amr: {
   ymax: 8,
   zmin: -8,
   zmax: 8,
-  n_ghostzones: 2,
+  n_ghostzones: 4,
   initial_refinement_level: 2,
   max_refinement_level: 6,
   regrid_every: -1,

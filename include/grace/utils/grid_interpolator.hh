@@ -7,10 +7,17 @@
  *
  *            grid_interpolator_t<poly_kind Kind, int Degree>
  *
- *        with two specializations:
+ *        with three specializations:
  *
  *          - poly_kind::lagrange   classical barycentric Lagrange of given
  *                                  order; values only.
+ *          - poly_kind::lagrange_smooth
+ *                                  the same polynomials, blended across each
+ *                                  cell so that value, gradient and Hessian
+ *                                  are continuous across cell faces. For
+ *                                  anything that is *solved* on sampled data
+ *                                  (the horizon finder); see the
+ *                                  specialization for why.
  *          - poly_kind::hermite    tensor-product Hermite (currently cubic,
  *                                  Degree==3), with both value and analytic
  *                                  gradient. Knot derivatives are NOT input
@@ -149,7 +156,7 @@ grace_search_points(
 // Polynomial kind tag.
 //=========================================================================
 
-enum class poly_kind { lagrange, hermite };
+enum class poly_kind { lagrange, lagrange_smooth, hermite };
 
 //=========================================================================
 // Primary template (no general definition).
@@ -536,6 +543,210 @@ struct grid_interpolator_t<poly_kind::lagrange, Order> {
     readonly_view_t<intersected_cell_descriptor_t> intersected_cells;
     readonly_view_t<interp_weights_t<Order>>       interp_weights;
     readonly_twod_view_t<int,3>                    interp_stencils;
+};
+
+//=========================================================================
+// Smooth Lagrange specialization.
+//
+// Plain Lagrange picks its stencil by the cell that contains the query, so
+// the interpolant jumps at every cell face: the two stencils either side of a
+// face are different polynomials, and they disagree there by the
+// interpolation error. At block faces, where a short ghost budget forces both
+// sides onto one-sided stencils, the jump is larger still. The gradient and
+// Hessian jump too.
+//
+// That is harmless for output but not for a solve. The horizon finder drives
+// Theta -- which depends on d_k gamma_ij -- to zero by Newton, and a residual
+// that jumps can step over zero instead of passing through it. When the
+// root lands on a face, Newton bounces across it in a two-cycle and never
+// converges (seen on Kerr-Schild: max|P Theta| stuck at ~6e-5 on the
+// equatorially symmetric grid, ~3e-4 on the full grid with a wider ghost
+// budget). The +/- delta radial finite difference that builds the Jacobian
+// straddles the same jump and is corrupted with it.
+//
+// The fix here keeps the polynomials and removes the switching. Between two
+// adjacent cell centres x_L and x_{L+1}, at t = (x - x_L)/h in [0,1], blend the
+// two order-`Order` stencils centred on L and on L+1:
+//
+//     f(x) = (1 - s(t)) P_L(x) + s(t) P_{L+1}(x),
+//     s(t) = 6 t^5 - 15 t^4 + 10 t^3.
+//
+// s, s' and s'' match their limits at both ends, and the stencil centred on a
+// node is the one used on both sides of it, so f, f' and f'' are continuous
+// everywhere. Accuracy order is unchanged: P_{L+1} - P_L = O(h^{Order+1}), so
+// the terms s' (P_{L+1} - P_L) and s'' (P_{L+1} - P_L) contribute O(h^Order)
+// to the gradient and O(h^{Order-1}) to the Hessian, the orders they already
+// have. On reflection-filled ghosts the blend is also exactly mirror-symmetric
+// about the symmetry plane (s(1-t) = 1 - s(t)), so even fields have zero
+// normal derivative on it.
+//
+// The blended weights are again a tensor product of 1-D weights, now over
+// Order + 2 nodes, so this reuses the Lagrange kernels of order Order + 1 and
+// only computes different weights.
+//
+// The blend needs Order/2 + 1 valid ghost cells (`smooth_ghost_width`). Where
+// the budget is shorter, the query falls back to the plain stencil, biased
+// inward as usual, and is continuous everywhere except within those cells of
+// a block face. Faces between refinement levels stay discontinuous regardless:
+// the two sides read different data there, not just different stencils.
+//=========================================================================
+
+template <int Order>
+struct grid_interpolator_t<poly_kind::lagrange_smooth, Order>
+    : grid_interpolator_t<poly_kind::lagrange, Order + 1>
+{
+    static_assert(Order % 2 == 0,
+        "lagrange_smooth blends odd-width stencils centred on cell centres; "
+        "Order must be even.");
+
+    using base_t = grid_interpolator_t<poly_kind::lagrange, Order + 1>;
+
+    static constexpr poly_kind kind              = poly_kind::lagrange_smooth;
+    static constexpr int       polynomial_degree = Order;
+    static constexpr int       stencil_width     = Order + 2;
+    /// Ghost cells needed for the blend to be available everywhere in a block.
+    static constexpr int       smooth_ghost_width = Order / 2 + 1;
+
+    explicit grid_interpolator_t(int valid_gz) : base_t(valid_gz) {}
+
+    void compute_weights(
+        std::vector<point_host_t> const& points,
+        std::vector<size_t> const& ipoints,
+        std::vector<intersected_cell_descriptor_t> const& icells
+    ) {
+        DECLARE_GRID_EXTENTS;
+        auto& coord_system = grace::coordinate_system::get();
+
+        // The base kernels index node ic of the window at cell offset
+        // ic - H + bias from the containing cell.
+        constexpr int H = base_t::stencil_half;
+        constexpr int W = Order + 2;
+        constexpr int R = Order / 2;      // half-width of one stencil
+
+        int const npts = static_cast<int>(ipoints.size());
+        this->npoints = npts;
+        this->weights.resize(npts);
+        this->stencils.resize(npts);
+
+        long const nxyz[3] = { static_cast<long>(nx),
+                               static_cast<long>(ny),
+                               static_cast<long>(nz) };
+        long const gz = static_cast<long>(this->_valid_gz);
+
+        for (int i = 0; i < npts; ++i) {
+            auto const& x    = points[ipoints[i]].second;
+            auto const  cell = icells[i];
+            long const  c3[3] = { static_cast<long>(cell.i),
+                                  static_cast<long>(cell.j),
+                                  static_cast<long>(cell.k) };
+
+            // Centre of the containing cell and of its upper neighbour: both
+            // have non-negative indices, and the other nodes sit at uniform
+            // spacing from them.
+            auto const xc = coord_system.get_physical_coordinates(
+                {cell.i, cell.j, cell.k}, cell.q, {0.5,0.5,0.5}, false);
+            auto const xn = coord_system.get_physical_coordinates(
+                {cell.i + 1, cell.j + 1, cell.k + 1}, cell.q, {0.5,0.5,0.5}, false);
+
+            interp_weights_t<Order + 1> iw{};
+            std::array<int,3> bias{{0,0,0}};
+
+            for (int d = 0; d < 3; ++d) {
+                long const c = c3[d];
+                long const n = nxyz[d];
+                double const h = xn[d] - xc[d];
+                double const u = (x[d] - xc[d]) / h;     // in [-1/2, 1/2)
+
+                // Window start, as a cell offset from c.
+                long const L     = (u >= 0.0) ? 0 : -1;  // lower bracketing node
+                long const start = L - R;
+                bool const fits  = (c + start >= -gz) && (c + start + W - 1 <= n - 1 + gz);
+
+                double A[W] = {}, A1[W] = {}, A2[W] = {};
+
+                if (fits) {
+                    double const t = u - static_cast<double>(L);   // in [0,1)
+                    double B[W] = {}, B1[W] = {}, B2[W] = {};
+                    // P_L on window nodes 0..Order, P_{L+1} on 1..Order+1.
+                    lagrange_basis_1d(t + R,       A, A1, A2);
+                    lagrange_basis_1d(t + R - 1.0, B + 1, B1 + 1, B2 + 1);
+
+                    double const s   = t*t*t * (t * (6.0*t - 15.0) + 10.0);
+                    double const s1  = 30.0 * t*t * (t - 1.0)*(t - 1.0);
+                    double const s2  = 60.0 * t * (t - 1.0) * (2.0*t - 1.0);
+                    for (int k = 0; k < W; ++k) {
+                        double const dP  = B [k] - A [k];
+                        double const dP1 = B1[k] - A1[k];
+                        A2[k] = A2[k] + s * (B2[k] - A2[k]) + 2.0 * s1 * dP1 + s2 * dP;
+                        A1[k] = A1[k] + s * dP1 + s1 * dP;
+                        A [k] = A [k] + s * dP;
+                    }
+                    bias[d] = static_cast<int>(start + H);
+                } else {
+                    // Fallback: the single stencil centred on c, shifted
+                    // inward to fit the budget, inside a window that fits too.
+                    long lo = -R;
+                    if (c + lo < -gz)                 lo = -gz - c;
+                    if (c + lo + Order > n - 1 + gz)  lo = n - 1 + gz - Order - c;
+                    long wstart = (c + lo + W - 1 <= n - 1 + gz) ? lo : lo - 1;
+                    ASSERT(c + wstart >= -gz,
+                        "grid_interpolator_t<lagrange_smooth," << Order << ">: "
+                        "grid is too small for the stencil along axis " << d
+                        << " (cell=" << c << ", n=" << n
+                        << ", _valid_gz=" << gz << ").");
+                    int const off = static_cast<int>(lo - wstart);   // 0 or 1
+                    lagrange_basis_1d(u - static_cast<double>(lo),
+                                      A + off, A1 + off, A2 + off);
+                    bias[d] = static_cast<int>(wstart + H);
+                }
+
+                for (int k = 0; k < W; ++k) {
+                    iw.w [k][d] = A [k];
+                    iw.w1[k][d] = A1[k] / h;
+                    iw.w2[k][d] = A2[k] / (h * h);
+                }
+            }
+
+            this->weights[i]  = iw;
+            this->stencils[i] = bias;
+        }
+
+        deep_copy_vec_to_const_view(this->intersected_cells, icells);
+        deep_copy_vec_to_const_2D_view(this->interp_stencils, this->stencils);
+        deep_copy_vec_to_const_view(this->interp_weights, this->weights);
+    }
+
+private:
+    /// Order-`Order` Lagrange basis on the nodes 0..Order, at position `s` in
+    /// node units: value, d/ds and d2/ds2 into w[0..Order]. Product form, so
+    /// it stays accurate at and between the nodes alike.
+    static void lagrange_basis_1d(double s, double* w, double* w1, double* w2) {
+        for (int a = 0; a <= Order; ++a) {
+            double denom = 1.0, v = 1.0, d1 = 0.0, d2 = 0.0;
+            for (int j = 0; j <= Order; ++j) {
+                if (j == a) continue;
+                denom *= static_cast<double>(a - j);
+                v     *= (s - j);
+            }
+            for (int k = 0; k <= Order; ++k) {
+                if (k == a) continue;
+                double p1 = 1.0;
+                for (int j = 0; j <= Order; ++j)
+                    if (j != a && j != k) p1 *= (s - j);
+                d1 += p1;
+                for (int m = 0; m <= Order; ++m) {
+                    if (m == a || m == k) continue;
+                    double p2 = 1.0;
+                    for (int j = 0; j <= Order; ++j)
+                        if (j != a && j != k && j != m) p2 *= (s - j);
+                    d2 += p2;
+                }
+            }
+            w [a] = v  / denom;
+            w1[a] = d1 / denom;
+            w2[a] = d2 / denom;
+        }
+    }
 };
 
 //=========================================================================

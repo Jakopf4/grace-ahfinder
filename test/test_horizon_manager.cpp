@@ -198,7 +198,7 @@ TEST_CASE("Output files are written and parse back", "[horizon_manager]") {
     double v;
     int n = 0;
     while (is >> v) ++n;
-    REQUIRE(n == 2 + 47);   // iteration, time, then the 47 series columns
+    REQUIRE(n == 2 + 48);   // iteration, time, then the 48 series columns
 }
 
 // The shape directory used to be created by the writer, on the first write the

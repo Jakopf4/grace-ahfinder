@@ -80,6 +80,7 @@
 #include <limits>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace grace {
@@ -148,8 +149,12 @@ struct horizon_config_t {
     /// Iterations of non-decreasing residual tolerated before declaring divergence.
     int    max_growth_iterations = 6;
 
-    /// Iterations improving by less than `stall_factor` before declaring the
-    /// solve stalled. Without this a solve that reaches its resolution floor in
+    /// Iterations failing to improve on the best max|P Theta| so far by
+    /// `stall_factor` before declaring the solve stalled. Against the best,
+    /// not the previous iterate, so that a two-cycle -- Newton bouncing across
+    /// a step in the data -- stalls instead of resetting the count on every
+    /// downswing. On max|P Theta|, not max|Theta|, because that is what Newton
+    /// reduces; max|Theta| has a data floor a transient iterate can dip below. Without this a solve that reaches its resolution floor in
     /// three steps burns every remaining iteration bouncing there and then
     /// reports failure -- which is both wasteful and misleading.
     ///
@@ -159,7 +164,8 @@ struct horizon_config_t {
     /// included. A genuine descent improves far faster than `stall_factor`, so
     /// there is no risk of cutting one short.
     int    max_stall_iterations = 2;
-    /// Residual ratio above which an iteration counts as no improvement.
+    /// Ratio to the best max|P Theta| so far above which an iteration counts
+    /// as no improvement.
     double stall_factor = 0.99;
     /// A stalled solve counts as found only if `residual * mean_radius` falls
     /// below this. Theta has dimensions of 1/length and a generic surface has
@@ -182,6 +188,15 @@ struct horizon_result_t {
     horizon_status_t status = horizon_status_t::max_iterations;
     int    iterations = 0;
     double residual   = 0.0;   ///< Final max|Theta| over the collocation points.
+    /// Final max|P Theta| over the collocation points, where P projects onto
+    /// the basis (l <= l_max). This is the part of the residual Newton acts on
+    /// and drives to round-off; `residual` additionally carries what the basis
+    /// cannot represent -- mostly cell-scale interpolation error in the grid
+    /// data -- which no choice of coefficients removes. So `projected_residual`
+    /// says whether the solve converged (the analogue of AHFinderDirect's
+    /// ||Theta||_inf, a collocation residual), and `residual` how consistent
+    /// the data is with a smooth horizon.
+    double projected_residual = 0.0;
 
     double area             = 0.0;
     /// Per-point fields over the collocation grid, retained for output.
@@ -291,7 +306,8 @@ inline void expansion_field(strahlkoerper_t const& surface,
 /**
  * @brief Solve Theta[h] = 0, starting from the surface's current shape.
  *
- * @param surface  In/out: the initial guess on entry, the horizon on success.
+ * @param surface  In/out: the initial guess on entry, the horizon on success
+ *                 -- for a stall, the best iterate seen, not the last one.
  *                 Left at the last iterate on failure, so a caller can inspect
  *                 or reset it.
  * @param geometry Callback supplying ADM data at the collocation points.
@@ -313,8 +329,23 @@ inline horizon_result_t find_horizon(
     std::vector<adm_point_t>        geom;
     std::vector<expansion_result_t> theta(np);
     std::vector<double>             theta_vals(np);
+    std::vector<double>             theta_lm(nc);
 
-    double previous_residual = std::numeric_limits<double>::infinity();
+    // The best iterate so far, by max|P Theta|. Progress is judged against it
+    // rather than against the previous iterate, and an accepted stall returns
+    // it rather than whichever iterate the solve happened to stop on. The
+    // geometry is kept with it so the diagnostics need no extra (collective)
+    // sample.
+    struct best_iterate_t {
+        double projected  = std::numeric_limits<double>::infinity();
+        double residual   = 0.0;
+        double mean_h     = 0.0;
+        int    iteration  = -1;
+        std::vector<double>      coefficients;
+        std::vector<adm_point_t> geom;
+        std::vector<double>      theta_vals;
+    } best;
+
     int    no_progress_streak    = 0;
     double streak_start_residual = std::numeric_limits<double>::infinity();
     double initial_mean_h    = -1.0;
@@ -365,6 +396,23 @@ inline horizon_result_t find_horizon(
         res.residual   = max_abs;
         res.iterations = iter;
 
+        // The projected residual. Convergence and stall acceptance stay on
+        // max|Theta|, which is what the tolerance has always meant; whether
+        // Newton is still making progress is judged on this (see the streak
+        // below). One analysis and one synthesis, O(np * nc) -- small next to
+        // the Jacobian assembly below, which is O(np * nc^2).
+        {
+            b.inverse(theta_vals.data(), theta_lm.data());
+            double max_proj = 0.0;
+            for (int p = 0; p < np; ++p) {
+                double const* Yp = Ym + static_cast<std::size_t>(p) * nc;
+                double v = 0.0;
+                for (int c = 0; c < nc; ++c) v += Yp[c] * theta_lm[c];
+                max_proj = std::max(max_proj, std::abs(v));
+            }
+            res.projected_residual = max_proj;
+        }
+
         // Runaway guard.
         if (initial_mean_h < 0.0) initial_mean_h = mean_h;
         else if (cfg.max_radius_growth > 0.0
@@ -375,7 +423,8 @@ inline horizon_result_t find_horizon(
 
         if (log && cfg.verbose) {
             log("  iter " + std::to_string(iter) +
-                "  max|Theta| = " + std::to_string(max_abs));
+                "  max|Theta| = " + std::to_string(max_abs) +
+                "  max|P Theta| = " + std::to_string(res.projected_residual));
         }
 
         if (max_abs < cfg.tolerance) {
@@ -401,8 +450,51 @@ inline horizon_result_t find_horizon(
         //
         // So count non-improvement once, remembering where the run of it
         // started, and let *proximity to a horizon* decide what the run means.
-        if (max_abs > cfg.stall_factor * previous_residual) {
-            if (no_progress_streak == 0) streak_start_residual = previous_residual;
+        //
+        // "Improvement" is measured against the best so far, not the previous
+        // iterate. Against the previous one a two-cycle is invisible: when the
+        // data has a step where the root should be -- a refinement boundary
+        // through the horizon, say -- Newton bounces across it, every downswing
+        // looks like progress and resets the streak, and the solve spends its
+        // whole budget to report `max_iterations` on a surface as good as the
+        // data allows. Against the best, the second downswing that fails to
+        // beat the first ends it.
+        //
+        // And it is measured on max|P Theta|, not max|Theta|, because only the
+        // former is what Newton reduces. On grid data max|Theta| has a floor
+        // made of what the basis cannot represent, and a half-converged
+        // iterate can sit *below* it by luck (seen: 1.95e-4 at iteration 3
+        // against 2.67e-4 converged, with max|P Theta| 1.8e-4 against ~1e-14).
+        // A best-so-far on max|Theta| would latch onto that iterate, call the
+        // real convergence "no progress" and return the unconverged surface.
+        // max|P Theta| instead falls to round-off and then stops, which is the
+        // stall, or keeps alternating, which is the cycle.
+        //
+        // Once max|P Theta| is at round-off there is nothing left for Newton to
+        // do, so that counts as no progress too. Otherwise the round-off
+        // jitter, which now and then sets a new minimum, keeps resetting the
+        // streak and every find pays extra iterations for nothing (measured:
+        // 9-10 instead of 7 on the grid test). Scale-free like `stall_accept`:
+        // Theta ~ 1/R, and round-off in it is a few hundred ulps of that.
+        constexpr double roundoff_floor =
+            1e4 * std::numeric_limits<double>::epsilon();
+        double const progress    = res.projected_residual;
+        bool const   no_progress = progress > cfg.stall_factor * best.projected
+                                || progress * mean_h < roundoff_floor;
+        double const best_before = best.projected;
+
+        if (progress < best.projected) {
+            best.projected    = progress;
+            best.residual     = max_abs;
+            best.mean_h       = mean_h;
+            best.iteration    = iter;
+            best.coefficients = surface.coefficients();
+            best.geom         = geom;
+            best.theta_vals   = theta_vals;
+        }
+
+        if (no_progress) {
+            if (no_progress_streak == 0) streak_start_residual = best_before;
             ++no_progress_streak;
 
             // Theta has dimensions of 1/length and a generic surface has
@@ -410,7 +502,14 @@ inline horizon_result_t find_horizon(
             // is small -- not whether the residual is. A run of non-improvement
             // this close to a horizon is the resolution floor and nothing more:
             // stop promptly and call it found.
+            //
+            // Judged on the *current* iterate as well as on the best one,
+            // which is what is returned. The best alone would let a residual
+            // that has grown ever since one good iterate be declared found --
+            // the very routing of growth into acceptance that the single
+            // streak exists to prevent.
             if (max_abs * mean_h < cfg.stall_accept
+                && best.residual * best.mean_h < cfg.stall_accept
                 && no_progress_streak >= cfg.max_stall_iterations) {
                 res.status = horizon_status_t::stalled;
                 res.found  = true;
@@ -422,7 +521,7 @@ inline horizon_result_t find_horizon(
             // the occasional uphill step -- and then classify by which way the
             // residual actually went over the run.
             if (no_progress_streak >= cfg.max_growth_iterations) {
-                res.status = (max_abs > streak_start_residual)
+                res.status = (progress > streak_start_residual)
                            ? horizon_status_t::diverged
                            : horizon_status_t::stalled;
                 break;
@@ -430,8 +529,6 @@ inline horizon_result_t find_horizon(
         } else {
             no_progress_streak = 0;
         }
-
-        previous_residual = max_abs;
 
         //-------------------------------------------------------------------
         // Per-point sensitivities of Theta to the six shape quantities.
@@ -564,6 +661,18 @@ inline horizon_result_t find_horizon(
 
         auto& a = surface.coefficients();
         for (int c = 0; c < nc; ++c) a[c] += scale * rhs[c];
+    }
+
+    // An accepted stall returns the best iterate. In a two-cycle the solve
+    // can stop on either side, and the worse side is worse by the full size of
+    // the step it is bouncing across. `iterations` still counts the work done.
+    if (res.found && res.status == horizon_status_t::stalled
+        && best.iteration >= 0 && best.iteration != res.iterations) {
+        surface.coefficients() = std::move(best.coefficients);
+        geom                   = std::move(best.geom);
+        theta_vals             = std::move(best.theta_vals);
+        res.residual           = best.residual;
+        res.projected_residual = best.projected;
     }
 
     //-----------------------------------------------------------------------

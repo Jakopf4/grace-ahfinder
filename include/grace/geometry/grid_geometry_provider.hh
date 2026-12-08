@@ -52,6 +52,7 @@
 #include <grace/physics/adm_from_evolution.hh>
 #include <grace/config/config_parser.hh>
 #include <grace/utils/point_cloud_sampler.hh>
+#include <grace/system/print.hh>
 
 #include <array>
 #include <vector>
@@ -60,16 +61,35 @@ namespace grace {
 
 class grid_geometry_provider_t {
 public:
-    /// @param valid_gz Ghost-cell budget for the interpolation stencil.
-    /// @param valid_gz    Ghost-cell budget for the interpolation stencil.
+    /// The interpolation stencil may use every ghost zone (`amr.n_ghostzones`):
+    /// they are all filled whenever the finder runs. That is what makes the
+    /// sampled data continuous across cell and same-level block faces, which
+    /// the Newton solve needs to converge (see poly_kind::lagrange_smooth; it
+    /// needs `point_cloud_sampler_t::smooth_ghost_width(interp_order)` of
+    /// them: 3 at order 4, 4 at order 6). Faces between refinement levels
+    /// still jump: the ghosts there are prolongated or restricted, not the
+    /// neighbour's data.
+    ///
     /// @param want_hessian Also sample d_k d_l gamma_ij, which the quasi-local
     ///                     measures (intrinsic curvature, Killing vector,
     ///                     multipoles) require. Costs a wider stencil.
-    explicit grid_geometry_provider_t(int valid_gz = 1, bool want_hessian = true)
-        : _sampler(valid_gz)
+    /// @param interp_order Polynomial degree of that stencil, 4 or 6; by
+    ///                     default `apparent_horizon.interpolation_order`.
+    explicit grid_geometry_provider_t(
+        bool want_hessian = true,
+        int  interp_order = get_param<int>("apparent_horizon", "interpolation_order"))
+        : _sampler(get_param<int>("amr", "n_ghostzones"), interp_order)
         , _var_idx(adm_sample_var_indices())
         , _want_hessian(want_hessian)
     {
+        int const ngz  = get_param<int>("amr", "n_ghostzones");
+        int const need = point_cloud_sampler_t::smooth_ghost_width(interp_order);
+        if (want_hessian && ngz < need)
+            GRACE_WARN("AH: interpolation_order = {} needs {} ghost zones to "
+                       "sample continuously across block faces, the grid has {}; "
+                       "near block faces the horizon solve may stall above "
+                       "round-off.", interp_order, need, ngz);
+
         char const* axis[3] = { "x", "y", "z" };
         char const* lo[3]   = { "xmin", "ymin", "zmin" };
         for (int d = 0; d < 3; ++d) {
@@ -142,6 +162,9 @@ public:
         }
         return true;
     }
+
+    /// Polynomial degree of the Hessian stencil in use, 4 or 6.
+    int interpolation_order() const { return _sampler.hessian_order(); }
 
 private:
     point_cloud_sampler_t _sampler;

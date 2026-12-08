@@ -68,7 +68,11 @@ std::vector<std::string> const kSeriesColumns{
     // Fluxes through the horizon. Zero unless compute_fluxes is on.
     "mdot", "edot", "ldot", "edot_em", "ldot_em", "phi_B", "phi_B_signed",
     // Constraint violation on the surface itself. Z4 only.
-    "ham_norm", "mom_norm"
+    "ham_norm", "mom_norm",
+    // max|P Theta|: the part of the residual inside the basis, which Newton
+    // drives to round-off. Appended rather than placed next to `residual` so
+    // existing column numbers stay valid.
+    "residual_projected"
 };
 
 }  // namespace
@@ -216,7 +220,9 @@ horizon_manager_impl_t::horizon_manager_impl_t() {
 
     // Built lazily so that constructing the manager costs nothing when no
     // horizon is ever due.
-    _provider = std::make_unique<grid_geometry_provider_t>(1);
+    // Samples with every ghost zone, so the geometry is continuous across cell
+    // and same-level block faces; without that Newton can two-cycle on a face.
+    _provider = std::make_unique<grid_geometry_provider_t>();
 
     // compute_fluxes is off by default: a vacuum run has no matter to
     // integrate, and turning it on is the user's assertion that the hydro
@@ -771,10 +777,10 @@ void horizon_manager_impl_t::find_and_write() {
             auto const res = find_now(i);
 
             if (_verbose && parallel::mpi_comm_rank() == 0) {
-                GRACE_INFO("AH [{}] {}: residual {:.3e} after {} iterations"
-                           "{}",
+                GRACE_INFO("AH [{}] {}: residual {:.3e} (projected {:.3e}) "
+                           "after {} iterations{}",
                            e.name, to_string(res.status), res.residual,
-                           res.iterations,
+                           res.projected_residual, res.iterations,
                            res.found ? fmt::format(", area {:.6e}, m_irr {:.6e}",
                                                    res.area, res.irreducible_mass)
                                      : std::string{});
@@ -849,7 +855,8 @@ void horizon_manager_impl_t::write_output(horizon_entry_t& e) {
         r.fluxes.mdot, r.fluxes.edot, r.fluxes.ldot,
         r.fluxes.edot_em, r.fluxes.ldot_em,
         r.fluxes.phi_B, r.fluxes.phi_B_signed,
-        r.fluxes.ham_norm, r.fluxes.mom_norm
+        r.fluxes.ham_norm, r.fluxes.mom_norm,
+        r.projected_residual
     };
     // Quantities that were not computed are NaN in the result struct, which is
     // the right in-memory marker but a poor one in a data file: it is

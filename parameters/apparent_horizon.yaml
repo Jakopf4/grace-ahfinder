@@ -63,6 +63,24 @@ apparent_horizon:
       extra collective samples per find.  Setting it is an assertion that the
       hydro variables are live.
 
+  interpolation_order:
+    type: int
+    default: 6
+    allowed: [4,6]
+    range: "[4,6]"
+    description: >
+      Polynomial degree, 4 or 6, of the smooth Lagrange interpolant that
+      samples the metric, the extrinsic curvature and their first and second
+      derivatives onto the surface.
+
+      6 is the more accurate: on Kerr-Schild with dx = M/8 and the horizon
+      inside one refinement level, it lowers the interpolation error ~25x,
+      max|Theta| at convergence ~30x and the error in the irreducible mass
+      ~20x against 4.  It costs ~2.3x as much per sample, which is +5-20% on
+      a warm-started find and +20-60% on a cold one.  Order 6 uses 4 ghost
+      zones and order 4 uses 3; with fewer the sampled data jumps near block
+      faces and the solve can stall above round-off.
+
   shape_format:
     type: keyword
     allowed: ["hdf5","ascii","both"]
