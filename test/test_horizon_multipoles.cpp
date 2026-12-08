@@ -63,6 +63,56 @@ kerr_case_t build(double a, int l_max = 16) {
     return c;
 }
 
+/// Closed-form multipoles of a Kerr horizon.
+///
+/// On the horizon the invariant coordinate is zeta = cos(theta) in the
+/// Boyer-Lindquist angle, and dA = R^2 dzeta dphi with R^2 = r_+^2 + a^2. With
+/// Psi_2 = -M / (r_+ - i a zeta)^3 the 2-Ricci scalar is -4 Re Psi_2, and one
+/// integration by parts turns the spin integrand into Im Psi_2:
+///
+///     M_n =  (M R^(n+2) / 4) int Rtilde   P_n(zeta) dzeta
+///     J_n = -(  R^(n+3) / 2) int Im Psi_2 P_n(zeta) dzeta
+///
+/// Both integrands are rational in zeta with poles at +-i r_+ / a, off the
+/// real axis, so Gauss-Legendre quadrature converges geometrically and 49
+/// nodes are far more than needed for any spin used here.
+horizon_multipoles_t kerr_horizon_moments(double M, double a) {
+    double const rp = M + std::sqrt(M * M - a * a);
+    double const R2 = rp * rp + a * a;
+    double const R  = std::sqrt(R2);
+
+    spherical_harmonic_basis_t const quad(48);   // only for its Gauss nodes
+
+    horizon_multipoles_t out;
+    for (int n = 0; n <= HORIZON_MULTIPOLE_MAX; ++n) {
+        double sum_m = 0.0, sum_j = 0.0;
+        for (int it = 0; it < quad.n_theta(); ++it) {
+            double const c = quad.cos_theta(it);
+            double const w = quad.weight(it, 0) * quad.n_phi() / (2.0 * M_PI);
+
+            double const den    = std::pow(rp * rp + a * a * c * c, 3);
+            double const ricci  = 2.0 * R2 * (rp * rp - 3.0 * a * a * c * c) / den;
+            double const im_psi = -M * a * c * (3.0 * rp * rp - a * a * c * c) / den;
+
+            // P_n by its three-term recurrence.
+            double p0 = 1.0, p1 = c;
+            for (int k = 1; k < n; ++k) {
+                double const p2 = ((2 * k + 1) * c * p1 - k * p0) / (k + 1);
+                p0 = p1;
+                p1 = p2;
+            }
+            double const P = (n == 0) ? 1.0 : p1;
+
+            sum_m += w * ricci  * P;
+            sum_j += w * im_psi * P;
+        }
+        out.mass[n] =  M * std::pow(R, n + 2) / 4.0 * sum_m;
+        out.spin[n] = -std::pow(R, n + 3) / 2.0 * sum_j;
+    }
+    out.valid = true;
+    return out;
+}
+
 }  // namespace
 
 //---------------------------------------------------------------------------
@@ -82,6 +132,42 @@ TEST_CASE("M_0 is the mass and J_1 is the spin", "[horizon_multipoles]") {
         REQUIRE_THAT(c.mp.mass[0],
                      Catch::Matchers::WithinRel(c.spin.christodoulou_mass, 1e-6));
         REQUIRE_THAT(c.mp.spin[1], Catch::Matchers::WithinAbs(c.spin.J, 1e-8));
+    }
+}
+
+TEST_CASE("Kerr multipoles match the closed form", "[horizon_multipoles]") {
+    // Every moment of a Kerr horizon is known in closed form, so this checks
+    // the whole chain at once -- Ricci scalar, spin density, the normalisation
+    // of the Killing vector and the scale of zeta -- against numbers the code
+    // had no part in producing.
+    //
+    // The symmetry and sign tests below cannot do that. A zeta that is too
+    // large by eps satisfies all of them while shifting M_n by ~eps M R^n, and
+    // that is how a 4e-4 error in the Killing vector's normalisation once put
+    // the wrong sign on M_6 at a = 0.6 without failing a single test.
+    //
+    // The tolerances follow the resolution: the faster the spin, the more
+    // harmonics its horizon needs. At l_max = 16 the worst moment is off by
+    // 1e-7 up to a = 0.6 and by 5e-6 at a = 0.8; a = 0.9 needs l_max = 24 to
+    // get back to 1e-7.
+    struct spin_case_t { double a; int l_max; double tol; };
+    for (auto const k : { spin_case_t{0.3, 16, 1e-6}, spin_case_t{0.6, 16, 1e-6},
+                          spin_case_t{0.8, 16, 2e-5}, spin_case_t{0.9, 24, 1e-6} }) {
+        auto const c     = build(k.a, k.l_max);
+        auto const exact = kerr_horizon_moments(1.0, k.a);
+        REQUIRE(c.mp.valid);
+
+        // The reference has to pass the same two identities as the code.
+        REQUIRE_THAT(exact.mass[0], Catch::Matchers::WithinAbs(1.0, 1e-13));
+        REQUIRE_THAT(exact.spin[1], Catch::Matchers::WithinAbs(k.a, 1e-13));
+
+        for (int n = 0; n <= HORIZON_MULTIPOLE_MAX; ++n) {
+            INFO("a=" << k.a << " l_max=" << k.l_max
+                 << ": M_" << n << " = " << c.mp.mass[n] << " (exact " << exact.mass[n]
+                 << "), J_" << n << " = " << c.mp.spin[n] << " (exact " << exact.spin[n] << ")");
+            REQUIRE_THAT(c.mp.mass[n], Catch::Matchers::WithinAbs(exact.mass[n], k.tol));
+            REQUIRE_THAT(c.mp.spin[n], Catch::Matchers::WithinAbs(exact.spin[n], k.tol));
+        }
     }
 }
 
@@ -116,11 +202,17 @@ TEST_CASE("A Schwarzschild horizon has no higher moments",
 
     REQUIRE_THAT(c.mp.mass[0], Catch::Matchers::WithinRel(1.0, 1e-6));
 
-    // Compared as dimensionless distortions M_n / (M R^n).  The R^n in the
+    // Compared as dimensionless distortions M_n / (M R^n): the R^n in the
     // normalisation amplifies a fixed relative error by R per order, so the raw
     // moments look progressively worse with n while the underlying accuracy is
-    // constant: at l_max = 16 every M_n / (M R^n) here sits near 2e-4, and the
-    // whole family falls by ~2 orders of magnitude on going to l_max = 32.
+    // constant.
+    //
+    // This is the sharpest available check on the scale of zeta. A round
+    // horizon has no preferred axis, so the solver returns whichever one its
+    // round-off picks -- in general not the polar axis -- and a relative error
+    // eps in the scale of zeta appears as eps in every even moment, because
+    // P_n(+-1) = 1. They sit near 1e-9, the level at which the three lowest
+    // eigenvalues are degenerate.
     double const R = c.surface.areal_radius(c.geom);
     double const M = c.spin.christodoulou_mass;
 
@@ -129,8 +221,8 @@ TEST_CASE("A Schwarzschild horizon has no higher moments",
         INFO("M_" << n << " = " << c.mp.mass[n]
              << " (dimensionless " << c.mp.mass[n] / norm << "), J_" << n
              << " = " << c.mp.spin[n]);
-        REQUIRE_THAT(c.mp.mass[n] / norm, Catch::Matchers::WithinAbs(0.0, 1e-3));
-        REQUIRE_THAT(c.mp.spin[n] / norm, Catch::Matchers::WithinAbs(0.0, 1e-3));
+        REQUIRE_THAT(c.mp.mass[n] / norm, Catch::Matchers::WithinAbs(0.0, 1e-7));
+        REQUIRE_THAT(c.mp.spin[n] / norm, Catch::Matchers::WithinAbs(0.0, 1e-7));
     }
 }
 

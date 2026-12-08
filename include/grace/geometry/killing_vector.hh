@@ -148,6 +148,92 @@ inline void angular_derivatives(strahlkoerper_t const& surface,
     }
 }
 
+/**
+ * @brief Extremum of a harmonic expansion, polished from a sampled estimate.
+ *
+ * Newton iteration on a quadratic fitted through nine values in the tangent
+ * plane at the current direction. Unit vectors rather than (theta, phi) keep
+ * it regular on the polar axis, which is exactly where the potential of an
+ * axisymmetric horizon has its extrema.
+ *
+ * @param b         Basis the expansion is in.
+ * @param a         Expansion coefficients.
+ * @param th,ph     Starting direction, e.g. the best point of a sampling grid.
+ * @param sign      +1 to refine a maximum, -1 a minimum.
+ * @param max_step  Largest move per iteration [rad]; keeps the iteration in the
+ *                  basin the starting point was sampled from.
+ * @return The extreme value. Never worse than the value at the start: a step
+ *         is only taken if it improves on the best seen so far.
+ */
+inline double refine_extremum(spherical_harmonic_basis_t const& b, const double* a,
+                              double th, double ph, double sign, double max_step)
+{
+    using vec3 = std::array<double,3>;
+
+    auto const value = [&](vec3 const& v) {
+        // atan2 rather than acos: accurate to round-off right up to the pole.
+        double const t = std::atan2(std::hypot(v[0], v[1]), v[2]);
+        double const p = std::atan2(v[1], v[0]);
+        return sign * b.evaluate_single(a, t, p);
+    };
+
+    vec3 n{ std::sin(th) * std::cos(ph), std::sin(th) * std::sin(ph), std::cos(th) };
+    double best = value(n);
+
+    // Stencil half-width [rad]. The gradient's truncation error ~h^2 misplaces
+    // the extremum by ~h^2, and the value there is second order in that.
+    double const h = 1e-4;
+
+    for (int iter = 0; iter < 8; ++iter) {
+        // Orthonormal tangent frame, built from the axis least aligned with n.
+        int k = 0;
+        for (int i = 1; i < 3; ++i) if (std::fabs(n[i]) < std::fabs(n[k])) k = i;
+        vec3 e1{ -n[k] * n[0], -n[k] * n[1], -n[k] * n[2] };
+        e1[k] += 1.0;
+        double const e1n = std::sqrt(e1[0]*e1[0] + e1[1]*e1[1] + e1[2]*e1[2]);
+        for (double& c : e1) c /= e1n;
+        vec3 const e2{ n[1]*e1[2] - n[2]*e1[1],
+                       n[2]*e1[0] - n[0]*e1[2],
+                       n[0]*e1[1] - n[1]*e1[0] };
+
+        auto const at = [&](double u, double v) {
+            return value({ n[0] + u*e1[0] + v*e2[0],
+                           n[1] + u*e1[1] + v*e2[1],
+                           n[2] + u*e1[2] + v*e2[2] });
+        };
+
+        double const fp0 = at( h, 0.0), fm0 = at(-h, 0.0);
+        double const f0p = at(0.0,  h), f0m = at(0.0, -h);
+        double const g1  = (fp0 - fm0) / (2.0 * h);
+        double const g2  = (f0p - f0m) / (2.0 * h);
+        double const H11 = (fp0 - 2.0 * best + fm0) / (h * h);
+        double const H22 = (f0p - 2.0 * best + f0m) / (h * h);
+        double const H12 = (at(h, h) - at(h, -h) - at(-h, h) + at(-h, -h))
+                         / (4.0 * h * h);
+
+        // A maximum of sign * f needs a negative-definite Hessian.
+        double const det = H11 * H22 - H12 * H12;
+        if (!(H11 < 0.0 && det > 0.0)) break;
+
+        double du = -( H22 * g1 - H12 * g2) / det;
+        double dv = -(-H12 * g1 + H11 * g2) / det;
+        double const len = std::hypot(du, dv);
+        if (len > max_step) { du *= max_step / len; dv *= max_step / len; }
+
+        vec3 c{ n[0] + du*e1[0] + dv*e2[0],
+                n[1] + du*e1[1] + dv*e2[1],
+                n[2] + du*e1[2] + dv*e2[2] };
+        double const cn = std::sqrt(c[0]*c[0] + c[1]*c[1] + c[2]*c[2]);
+        for (double& x : c) x /= cn;
+
+        double const fc = value(c);
+        if (!(fc > best)) break;    // converged to round-off
+        n    = c;
+        best = fc;
+    }
+    return sign * best;
+}
+
 }  // namespace detail
 
 /**
@@ -322,10 +408,11 @@ inline akv_result_t approximate_killing_vector(
     //-----------------------------------------------------------------------
     // Normalise so that the orbits have affine period 2 pi.
     //
-    // z is evaluated on a grid several times finer than the collocation set:
-    // Gauss-Legendre nodes never reach the poles, where z is extremal for an
-    // axisymmetric surface, so taking the extrema over collocation points alone
-    // would under-estimate the span by ~1% and bias J by the same amount.
+    // The period is area / (2 pi * span of z), so the span has to be exact: any
+    // shortfall goes straight into J, and into the scale of zeta that the
+    // multipoles are taken against. A sampling grid only locates the two
+    // extrema -- it misses them by O(spacing^2), which was 8e-4 of the span at
+    // l_max = 8 -- and refine_extremum() then finds each to round-off.
     //-----------------------------------------------------------------------
     {
         int const nth = 4 * b.n_theta() + 1;
@@ -334,14 +421,19 @@ inline akv_result_t approximate_killing_vector(
         for (int j = 0; j < nph; ++j) ph[j] = 2.0 * M_PI * j / nph;
 
         double zmin =  1e300, zmax = -1e300;
+        double th_min = 0.0, ph_min = 0.0, th_max = 0.0, ph_max = 0.0;
         for (int i = 0; i < nth; ++i) {
             double const th = M_PI * (i + 0.5) / nth;
             b.evaluate_ring(a.data(), th, ph.data(), nph, ring.data());
-            for (double const v : ring) {
-                zmin = std::min(zmin, v);
-                zmax = std::max(zmax, v);
+            for (int j = 0; j < nph; ++j) {
+                if (ring[j] < zmin) { zmin = ring[j]; th_min = th; ph_min = ph[j]; }
+                if (ring[j] > zmax) { zmax = ring[j]; th_max = th; ph_max = ph[j]; }
             }
         }
+        double const cell = M_PI / nth;
+        zmin = detail::refine_extremum(b, a.data(), th_min, ph_min, -1.0, cell);
+        zmax = detail::refine_extremum(b, a.data(), th_max, ph_max, +1.0, cell);
+
         double const span = zmax - zmin;
         if (!(span > 0.0)) return out;
         double scale = (area / (2.0 * M_PI)) / span;

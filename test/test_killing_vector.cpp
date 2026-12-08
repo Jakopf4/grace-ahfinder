@@ -28,6 +28,7 @@
 #include <grace/geometry/killing_vector.hh>
 #include <grace/physics/analytic_geometry.hh>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <vector>
@@ -112,6 +113,72 @@ TEST_CASE("Killing vector is normalised to a 2 pi rotation", "[killing_vector]")
     REQUIRE_THAT(max_norm, Catch::Matchers::WithinRel(r, 1e-3));
 }
 
+TEST_CASE("refine_extremum finds the extremes of a harmonic expansion",
+          "[killing_vector]") {
+    // The scale of the Killing vector, and with it J, comes from the span of
+    // its potential, so both extrema have to be exact wherever the axis points.
+    //
+    // Here f = z' + 0.8 x'y' in a frame whose z' is a chosen axis. Since
+    // x'y' <= (1 - z'^2)/2, its maximum +1 is on the axis and its minimum -1 at
+    // the antipode. The curvatures there are 0.2 and 1.8, along directions at
+    // 45 degrees to x' and y', so the search needs the full Hessian and not
+    // just its diagonal. Each search starts 0.05 rad away, as it would from a
+    // sampling grid, and two of the axes are the poles, where (theta, phi) is
+    // singular.
+    using vec3 = std::array<double,3>;
+    auto const cross = [](vec3 const& u, vec3 const& v) {
+        return vec3{ u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0] };
+    };
+    auto const dot = [](vec3 const& u, vec3 const& v) {
+        return u[0]*v[0] + u[1]*v[1] + u[2]*v[2];
+    };
+    auto const unit = [&](vec3 v) {
+        double const n = std::sqrt(dot(v, v));
+        for (double& c : v) c /= n;
+        return v;
+    };
+
+    spherical_harmonic_basis_t b(8);
+
+    for (vec3 const raw : { vec3{ 0.0, 0.0, 1.0 }, vec3{ 0.0, 0.0, -1.0 },
+                            vec3{ 1.0, 0.0, 0.0 }, vec3{ -0.83, 0.21, -0.52 } }) {
+        vec3 const ez = unit(raw);
+        int k = 0;
+        for (int i = 1; i < 3; ++i) if (std::fabs(ez[i]) < std::fabs(ez[k])) k = i;
+        vec3 ref{ 0.0, 0.0, 0.0 };
+        ref[k] = 1.0;
+        vec3 const ex = unit(cross(ref, ez));
+        vec3 const ey = cross(ez, ex);
+
+        std::vector<double> f(b.n_points()), a(b.n_coeffs());
+        for (int it = 0; it < b.n_theta(); ++it)
+            for (int ip = 0; ip < b.n_phi(); ++ip) {
+                vec3 const x{ b.sin_theta(it) * std::cos(b.phi(ip)),
+                              b.sin_theta(it) * std::sin(b.phi(ip)),
+                              b.cos_theta(it) };
+                f[b.point_index(it, ip)] = dot(x, ez) + 0.8 * dot(x, ex) * dot(x, ey);
+            }
+        b.inverse(f.data(), a.data());
+
+        double const th  = std::acos(ez[2]);
+        double const ph  = std::atan2(ez[1], ez[0]);
+        double const off = 0.05;
+
+        // The starting points really are short of the extrema.
+        REQUIRE(b.evaluate_single(a.data(), th + off, ph)               <  1.0 - 1e-4);
+        REQUIRE(b.evaluate_single(a.data(), M_PI - th + off, ph + M_PI) > -1.0 + 1e-4);
+
+        double const fmax = detail::refine_extremum(b, a.data(), th + off, ph, +1.0, 0.1);
+        double const fmin = detail::refine_extremum(b, a.data(), M_PI - th + off,
+                                                    ph + M_PI, -1.0, 0.1);
+
+        INFO("axis = (" << ez[0] << ", " << ez[1] << ", " << ez[2]
+             << "): max - 1 = " << fmax - 1.0 << ", min + 1 = " << fmin + 1.0);
+        REQUIRE_THAT(fmax, Catch::Matchers::WithinAbs( 1.0, 1e-12));
+        REQUIRE_THAT(fmin, Catch::Matchers::WithinAbs(-1.0, 1e-12));
+    }
+}
+
 TEST_CASE("AKV spin reproduces J = a M on the Kerr horizon", "[killing_vector]") {
     for (double a : {0.0, 0.2, 0.4, 0.6, 0.8}) {
         kerr_schild_geometry_t ks(1.0, a);
@@ -125,14 +192,19 @@ TEST_CASE("AKV spin reproduces J = a M on the Kerr horizon", "[killing_vector]")
         INFO("a=" << a << " J = " << spin.J << ", defect = " << spin.killing_defect
              << ", gap = " << spin.eigenvalue_gap);
         REQUIRE(spin.valid);
-        REQUIRE_THAT(spin.J, Catch::Matchers::WithinAbs(a, 2e-3));
+
+        // Limited only by the resolution of the surface: 1e-5 at a = 0.8 with
+        // l_max = 12, and far below that for slower spins. Nothing in the
+        // normalisation is allowed to cost accuracy on top -- sampling the
+        // potential's extrema instead of solving for them once put 2e-4 here.
+        REQUIRE_THAT(spin.J, Catch::Matchers::WithinAbs(a, 3e-5));
 
         // A Kerr horizon is axisymmetric, so the AKV is a true Killing vector.
         REQUIRE(spin.killing_defect < 1e-3);
 
         // And the Christodoulou mass must still return the ADM mass.
-        REQUIRE_THAT(spin.christodoulou_mass, Catch::Matchers::WithinRel(1.0, 2e-3));
-        REQUIRE_THAT(spin.dimensionless, Catch::Matchers::WithinAbs(a, 2e-3));
+        REQUIRE_THAT(spin.christodoulou_mass, Catch::Matchers::WithinRel(1.0, 1e-5));
+        REQUIRE_THAT(spin.dimensionless, Catch::Matchers::WithinAbs(a, 3e-5));
     }
 }
 
@@ -153,7 +225,7 @@ TEST_CASE("AKV and coordinate-generator spins agree on Kerr", "[killing_vector]"
         INFO("a=" << a << " coordinate |J| = " << coord.magnitude
              << ", AKV J = " << akv.J);
         REQUIRE_THAT(std::abs(akv.J),
-                     Catch::Matchers::WithinRel(coord.magnitude, 3e-3));
+                     Catch::Matchers::WithinRel(coord.magnitude, 1e-5));
     }
 }
 
