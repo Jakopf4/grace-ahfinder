@@ -78,26 +78,13 @@ public:
     explicit grid_geometry_provider_t(
         bool want_hessian = true,
         int  interp_order = get_param<int>("apparent_horizon", "interpolation_order"))
-        : _sampler(get_param<int>("amr", "n_ghostzones"), interp_order)
-        , _var_idx(adm_sample_var_indices())
-        , _want_hessian(want_hessian)
-    {
-        int const ngz  = get_param<int>("amr", "n_ghostzones");
-        int const need = point_cloud_sampler_t::smooth_ghost_width(interp_order);
-        if (want_hessian && ngz < need)
-            GRACE_WARN("AH: interpolation_order = {} needs {} ghost zones to "
-                       "sample continuously across block faces, the grid has {}; "
-                       "near block faces the horizon solve may stall above "
-                       "round-off.", interp_order, need, ngz);
+        : grid_geometry_provider_t(want_hessian, interp_order,
+                                   get_param<int>("amr", "n_ghostzones"))
+    {}
 
-        char const* axis[3] = { "x", "y", "z" };
-        char const* lo[3]   = { "xmin", "ymin", "zmin" };
-        for (int d = 0; d < 3; ++d) {
-            _reflect[d] = get_param<bool>("amr", "reflection_symmetries", axis[d]);
-            _plane[d]   = get_param<double>("amr", lo[d]);
-            _any_reflect = _any_reflect || _reflect[d];
-        }
-    }
+    /// The first argument used to be a ghost-zone count. An integer there
+    /// would now convert silently to `want_hessian`, so refuse it.
+    explicit grid_geometry_provider_t(int) = delete;
 
     /// Sample the geometry at `pts`.  Returns false if any point is outside the
     /// domain, in which case `out` is left unspecified.
@@ -167,6 +154,27 @@ public:
     int interpolation_order() const { return _sampler.hessian_order(); }
 
 private:
+    grid_geometry_provider_t(bool want_hessian, int interp_order, int ngz)
+        : _sampler(ngz, interp_order)
+        , _var_idx(adm_sample_var_indices())
+        , _want_hessian(want_hessian)
+    {
+        int const need = point_cloud_sampler_t::smooth_ghost_width(interp_order);
+        if (want_hessian && ngz < need)
+            GRACE_WARN("AH: interpolation_order = {} needs {} ghost zones to "
+                       "sample continuously across block faces, the grid has {}; "
+                       "near block faces the horizon solve may stall above "
+                       "round-off.", interp_order, need, ngz);
+
+        char const* axis[3] = { "x", "y", "z" };
+        char const* lo[3]   = { "xmin", "ymin", "zmin" };
+        for (int d = 0; d < 3; ++d) {
+            _reflect[d] = get_param<bool>("amr", "reflection_symmetries", axis[d]);
+            _plane[d]   = get_param<double>("amr", lo[d]);
+            _any_reflect = _any_reflect || _reflect[d];
+        }
+    }
+
     point_cloud_sampler_t _sampler;
     std::vector<int>      _var_idx;
     bool                  _want_hessian;

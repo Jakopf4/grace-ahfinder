@@ -18,6 +18,7 @@
 
 #include <grace/utils/dense_solve.hh>
 
+#include <algorithm>
 #include <cmath>
 #include <random>
 #include <vector>
@@ -49,6 +50,75 @@ std::vector<double> well_conditioned(int n, unsigned seed) {
         A[i * n + i] = off + 1.0 + std::abs(d(rng));
     }
     return A;
+}
+
+/// A random orthogonal matrix (columns orthonormal), by Gram-Schmidt.
+std::vector<double> random_orthogonal(int n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> d(-1.0, 1.0);
+    std::vector<double> Q(n * n);
+    for (auto& v : Q) v = d(rng);
+    for (int j = 0; j < n; ++j) {
+        // Twice: one pass loses orthogonality once n is no longer tiny.
+        for (int pass = 0; pass < 2; ++pass)
+            for (int k = 0; k < j; ++k) {
+                double dot = 0;
+                for (int i = 0; i < n; ++i) dot += Q[i*n + j] * Q[i*n + k];
+                for (int i = 0; i < n; ++i) Q[i*n + j] -= dot * Q[i*n + k];
+            }
+        double nrm = 0;
+        for (int i = 0; i < n; ++i) nrm += Q[i*n + j] * Q[i*n + j];
+        nrm = std::sqrt(nrm);
+        for (int i = 0; i < n; ++i) Q[i*n + j] /= nrm;
+    }
+    return Q;
+}
+
+/// A = Q diag(spectrum) Q^T, so the eigenvalues are known independently of
+/// any solver.
+std::vector<double> with_spectrum(std::vector<double> const& spectrum, unsigned seed) {
+    int const n = static_cast<int>(spectrum.size());
+    auto const Q = random_orthogonal(n, seed);
+    std::vector<double> A(n * n, 0.0);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            for (int k = 0; k < n; ++k)
+                A[i*n + j] += Q[i*n + k] * spectrum[k] * Q[j*n + k];
+    return A;
+}
+
+/// What an eigen-decomposition of the symmetric matrix A must satisfy, checked
+/// directly: ascending eigenvalues, A v = lambda v, orthonormal eigenvectors.
+void require_eigen_decomposition(std::vector<double> const& A, int n,
+                                 std::vector<double> const& eval,
+                                 std::vector<double> const& evec, double tol) {
+    REQUIRE(eval.size() == static_cast<std::size_t>(n));
+    REQUIRE(evec.size() == static_cast<std::size_t>(n) * n);
+
+    for (int j = 1; j < n; ++j) {
+        INFO("eigenvalues " << j - 1 << " and " << j);
+        REQUIRE(eval[j - 1] <= eval[j]);
+    }
+
+    double worst_residual = 0.0, worst_overlap = 0.0;
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            double av = 0;
+            for (int k = 0; k < n; ++k) av += A[i*n + k] * evec[k*n + j];
+            worst_residual = std::max(worst_residual,
+                                      std::abs(av - eval[j] * evec[i*n + j]));
+        }
+        for (int k = 0; k <= j; ++k) {
+            double dot = 0;
+            for (int i = 0; i < n; ++i) dot += evec[i*n + j] * evec[i*n + k];
+            worst_overlap = std::max(worst_overlap,
+                                     std::abs(dot - (j == k ? 1.0 : 0.0)));
+        }
+    }
+    INFO("largest |A v - lambda v| " << worst_residual
+         << ", largest departure from orthonormality " << worst_overlap);
+    REQUIRE(worst_residual < tol);
+    REQUIRE(worst_overlap  < tol);
 }
 
 }  // namespace
@@ -261,53 +331,123 @@ TEST_CASE("QR rejects rank-deficient and underdetermined input", "[dense_solve]"
 // Symmetric eigenproblems
 //---------------------------------------------------------------------------
 
-TEST_CASE("Jacobi recovers a known symmetric spectrum", "[dense_solve]") {
-    // Build A = Q D Q^T from an explicit orthogonal Q, so both eigenvalues and
-    // eigenvectors are known independently of the solver.
-    int const n = 6;
-    std::vector<double> want{-3.0, -0.5, 0.0, 1.0, 2.5, 9.0};
+TEST_CASE("Symmetric eigen-solver recovers a known spectrum", "[dense_solve]") {
+    std::vector<double> const want{-3.0, -0.5, 0.0, 1.0, 2.5, 9.0};
+    int const n = static_cast<int>(want.size());
 
-    // Orthogonal Q from Gram-Schmidt on a fixed pseudo-random matrix.
-    std::mt19937 rng(4242u);
-    std::uniform_real_distribution<double> d(-1.0, 1.0);
-    std::vector<double> Q(n * n);
-    for (auto& v : Q) v = d(rng);
-    for (int j = 0; j < n; ++j) {
-        for (int k = 0; k < j; ++k) {
-            double dot = 0;
-            for (int i = 0; i < n; ++i) dot += Q[i*n + j] * Q[i*n + k];
-            for (int i = 0; i < n; ++i) Q[i*n + j] -= dot * Q[i*n + k];
-        }
-        double nrm = 0;
-        for (int i = 0; i < n; ++i) nrm += Q[i*n + j] * Q[i*n + j];
-        nrm = std::sqrt(nrm);
-        for (int i = 0; i < n; ++i) Q[i*n + j] /= nrm;
-    }
-
-    std::vector<double> A(n * n, 0.0);
-    for (int i = 0; i < n; ++i)
-        for (int j = 0; j < n; ++j)
-            for (int k = 0; k < n; ++k)
-                A[i*n + j] += Q[i*n + k] * want[k] * Q[j*n + k];
-
-    auto const A0 = A;
+    auto const A0 = with_spectrum(want, 4242u);
+    auto A = A0;
     std::vector<double> eval, evec;
-    REQUIRE(jacobi_eigen_symmetric(A, n, eval, evec));
+    REQUIRE(symmetric_eigen(A, n, eval, evec));
 
-    REQUIRE(eval.size() == static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         INFO("eigenvalue " << i);
-        REQUIRE_THAT(eval[i], Catch::Matchers::WithinAbs(want[i], 1e-10));
+        REQUIRE_THAT(eval[i], Catch::Matchers::WithinAbs(want[i], 1e-13));
     }
+    require_eigen_decomposition(A0, n, eval, evec, 1e-13);
+}
 
-    // A v = lambda v for every recovered pair.
-    for (int j = 0; j < n; ++j)
+TEST_CASE("Symmetric eigen-solver separates repeated eigenvalues", "[dense_solve]") {
+    // The spectrum the Killing-vector problem has on a round sphere,
+    // l(l+1)/2 - 1 with multiplicity 2l+1: three zeros, five 2s, seven 5s and
+    // nine 9s. Within a repeated eigenvalue any basis is a correct answer, but
+    // it must still be an orthonormal one -- which is where a careless solver
+    // fails.
+    std::vector<double> want;
+    for (int l = 1; l <= 4; ++l)
+        want.insert(want.end(), 2 * l + 1, 0.5 * l * (l + 1) - 1.0);
+    int const n = static_cast<int>(want.size());
+
+    auto const A0 = with_spectrum(want, 99u);
+    auto A = A0;
+    std::vector<double> eval, evec;
+    REQUIRE(symmetric_eigen(A, n, eval, evec));
+
+    for (int i = 0; i < n; ++i) {
+        INFO("eigenvalue " << i);
+        REQUIRE_THAT(eval[i], Catch::Matchers::WithinAbs(want[i], 1e-12));
+    }
+    require_eigen_decomposition(A0, n, eval, evec, 1e-12);
+}
+
+TEST_CASE("Symmetric eigen-solver handles matrices that need no work",
+          "[dense_solve]") {
+    std::vector<double> eval, evec;
+
+    SECTION("1 x 1") {
+        std::vector<double> A{-4.5};
+        REQUIRE(symmetric_eigen(A, 1, eval, evec));
+        REQUIRE(eval[0] == -4.5);
+        REQUIRE(std::abs(evec[0]) == 1.0);
+    }
+    SECTION("2 x 2") {
+        std::vector<double> const A0{2.0, 1.0,
+                                     1.0, 2.0};
+        auto A = A0;
+        REQUIRE(symmetric_eigen(A, 2, eval, evec));
+        REQUIRE_THAT(eval[0], Catch::Matchers::WithinAbs(1.0, 1e-15));
+        REQUIRE_THAT(eval[1], Catch::Matchers::WithinAbs(3.0, 1e-15));
+        require_eigen_decomposition(A0, 2, eval, evec, 1e-15);
+    }
+    SECTION("already diagonal, out of order") {
+        int const n = 5;
+        std::vector<double> const diag{3.0, -1.0, 7.0, 0.0, 2.0};
+        std::vector<double> A0(n * n, 0.0);
+        for (int i = 0; i < n; ++i) A0[i*n + i] = diag[i];
+        auto A = A0;
+        REQUIRE(symmetric_eigen(A, n, eval, evec));
+        REQUIRE(eval == std::vector<double>{-1.0, 0.0, 2.0, 3.0, 7.0});
+        require_eigen_decomposition(A0, n, eval, evec, 1e-15);
+    }
+    SECTION("zero") {
+        int const n = 4;
+        std::vector<double> const A0(n * n, 0.0);
+        auto A = A0;
+        REQUIRE(symmetric_eigen(A, n, eval, evec));
+        REQUIRE(eval == std::vector<double>(n, 0.0));
+        require_eigen_decomposition(A0, n, eval, evec, 1e-15);
+    }
+    SECTION("already tridiagonal") {
+        // The second-difference matrix: eigenvalues 2 - 2 cos(k pi / (n+1)).
+        int const n = 50;
+        std::vector<double> A0(n * n, 0.0);
         for (int i = 0; i < n; ++i) {
-            double av = 0;
-            for (int k = 0; k < n; ++k) av += A0[i*n + k] * evec[k*n + j];
-            INFO("pair " << j << " row " << i);
-            REQUIRE_THAT(av, Catch::Matchers::WithinAbs(eval[j] * evec[i*n + j], 1e-9));
+            A0[i*n + i] = 2.0;
+            if (i + 1 < n) A0[i*n + i + 1] = A0[(i + 1)*n + i] = -1.0;
         }
+        auto A = A0;
+        REQUIRE(symmetric_eigen(A, n, eval, evec));
+        for (int k = 1; k <= n; ++k) {
+            INFO("mode " << k);
+            REQUIRE_THAT(eval[k - 1], Catch::Matchers::WithinAbs(
+                             2.0 - 2.0 * std::cos(k * M_PI / (n + 1)), 1e-13));
+        }
+        require_eigen_decomposition(A0, n, eval, evec, 1e-13);
+    }
+}
+
+TEST_CASE("Symmetric eigen-solver at the size of a Killing-vector solve",
+          "[dense_solve]") {
+    // n = (l_max+1)^2 - 1 at l_max = 12, dense, with eigenvalues spread over
+    // four decades in both signs.
+    int const n = 168;
+    std::mt19937 rng(2718u);
+    std::uniform_real_distribution<double> d(-1.0, 1.0);
+    std::vector<double> want(n);
+    for (auto& v : want) v = std::copysign(std::pow(10.0, 2.0 * d(rng)), d(rng));
+    std::sort(want.begin(), want.end());
+
+    auto const A0 = with_spectrum(want, 31u);
+    auto A = A0;
+    std::vector<double> eval, evec;
+    REQUIRE(symmetric_eigen(A, n, eval, evec));
+
+    // ||A|| is 100, so 1e-11 is ~500 ulps of it.
+    for (int i = 0; i < n; ++i) {
+        INFO("eigenvalue " << i);
+        REQUIRE_THAT(eval[i], Catch::Matchers::WithinAbs(want[i], 1e-11));
+    }
+    require_eigen_decomposition(A0, n, eval, evec, 1e-11);
 }
 
 TEST_CASE("Cholesky rejects a non-positive-definite matrix", "[dense_solve]") {

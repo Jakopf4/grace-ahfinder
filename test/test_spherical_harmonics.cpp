@@ -278,6 +278,35 @@ TEST_CASE("evaluate_single agrees with evaluate at collocation points",
     }
 }
 
+TEST_CASE("evaluate_ring agrees with evaluate along each collocation ring",
+          "[spherical_harmonics]") {
+    // evaluate_ring() runs the Legendre recursion once and then steps through
+    // the phi values, building cos(m phi) and sin(m phi) by recurrence. The
+    // precomputed matrices behind evaluate() share none of that, so a ring of
+    // collocation points checks it -- in particular that nothing carries over
+    // from one phi to the next.
+    int const l_max = 9;
+    spherical_harmonic_basis_t basis(l_max);
+    auto const a = random_coeffs(l_max, 31337u);
+
+    int const np = basis.n_points();
+    std::vector<double> h(np), dth(np), dph(np);
+    basis.evaluate(a.data(), h.data(), dth.data(), dph.data());
+
+    std::vector<double> ph(basis.n_phi()), ring(basis.n_phi());
+    for (int ip = 0; ip < basis.n_phi(); ++ip) ph[ip] = basis.phi(ip);
+
+    for (int it = 0; it < basis.n_theta(); ++it) {
+        basis.evaluate_ring(a.data(), basis.theta(it), ph.data(),
+                            basis.n_phi(), ring.data());
+        for (int ip = 0; ip < basis.n_phi(); ++ip) {
+            INFO("it=" << it << " ip=" << ip);
+            REQUIRE_THAT(ring[ip],
+                Catch::Matchers::WithinAbs(h[basis.point_index(it, ip)], 1e-12));
+        }
+    }
+}
+
 //---------------------------------------------------------------------------
 // Angular derivatives
 //---------------------------------------------------------------------------

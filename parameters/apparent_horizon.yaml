@@ -171,8 +171,8 @@ apparent_horizon:
           (l_max+1)^2 coefficients on an (l_max+1) x (2*l_max+1) Gauss-Legendre
           collocation grid.  Cost grows steeply: the Newton system is dense and
           (l_max+1)^2 on a side, and the quasi-local Killing-vector eigensolve
-          is O(l_max^6) -- 3.5 ms at l_max = 8, 21 ms at l_max = 12, and the
-          dominant cost of a find by l_max = 16, where the manager warns.
+          is O(l_max^6) -- 0.7 ms at l_max = 8, 6.5 ms at l_max = 12, 32 ms at
+          l_max = 16 and 0.12 s at l_max = 20, where the manager warns.
           Raise this only for genuinely distorted horizons.
 
       initial_radius:

@@ -360,6 +360,12 @@ set_tests_properties(grmhd_kernels_test PROPERTIES LABELS "fast;physics")
 add_test(NAME grid_interpolator_test COMMAND
         mpirun -n 1 ./grid_interpolator_test --grace-parfile ./configs/basic_config.yaml )
 set_tests_properties(grid_interpolator_test PROPERTIES LABELS "fast")
+# Same binary on a grid with four ghost zones, the production count: only there
+# does the smooth Lagrange interpolant have room to blend right up to a block
+# face (order 6 needs all four), which the two-ghost run above cannot reach.
+add_test(NAME grid_interpolator_4gz_test COMMAND
+        mpirun -n 1 ./grid_interpolator_test --grace-parfile ./configs/kerr_schild_horizon.yaml )
+set_tests_properties(grid_interpolator_4gz_test PROPERTIES LABELS "fast")
 add_test(NAME point_cloud_sampler_test COMMAND
         mpirun -n 1 ./point_cloud_sampler_test --grace-parfile ./configs/basic_config.yaml )
 set_tests_properties(point_cloud_sampler_test PROPERTIES LABELS "fast")

@@ -22,6 +22,7 @@
  * @date 2026-04-28
  */
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -31,6 +32,7 @@
 
 #include <grace/amr/grace_amr.hh>
 #include <grace/amr/amr_functions.hh>
+#include <grace/config/config_parser.hh>
 #include <grace/coordinates/coordinate_systems.hh>
 #include <grace/data_structures/variables.hh>
 #include <grace/data_structures/memory_defaults.hh>
@@ -38,6 +40,7 @@
 
 #include <grace/utils/grid_interpolator.hh>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <vector>
@@ -410,6 +413,282 @@ TEST_CASE("grid_interpolator_t<lagrange,4>: exact value, gradient and Hessian "
         for (int d = 0; d < 6; ++d) {
             INFO("Hessian component " << d);
             REQUIRE_THAT(hsn_h(i,0,d), Catch::Matchers::WithinAbs(hx[d], 1e-7));
+        }
+    }
+}
+
+
+//---------------------------------------------------------------------------
+// Smooth Lagrange
+//---------------------------------------------------------------------------
+
+namespace {
+
+/// Value, gradient (x, y, z) and packed Hessian (xx, xy, xz, yy, yz, zz).
+using jet_t = std::array<double,10>;
+
+/// The derivative order of each jet_t entry.
+constexpr std::array<int,10> jet_order = {0, 1, 1, 1, 2, 2, 2, 2, 2, 2};
+
+/// p(x/L) q(y/L) r(z/L) with 1-D polynomials of degree `degree`, and its exact
+/// derivatives. Every monomial x^a y^b z^c with a, b, c <= degree is present,
+/// so a tensor-product stencil is exercised at its full order in the value and
+/// in all six Hessian components. L keeps the arguments, and so the values,
+/// of order one whatever the domain size.
+struct product_polynomial_t {
+    int    degree;
+    double L;
+
+    jet_t operator()(double x, double y, double z) const {
+        static constexpr double cx[7] = {1.0,  0.7, -0.5,  0.3,  0.9, -0.4,  0.6};
+        static constexpr double cy[7] = {0.8, -0.6,  0.4,  0.7, -0.3,  0.5, -0.2};
+        static constexpr double cz[7] = {1.2,  0.5,  0.3, -0.8,  0.2,  0.6,  0.4};
+        auto const p = horner(cx, x / L);
+        auto const q = horner(cy, y / L);
+        auto const r = horner(cz, z / L);
+        double const i1 = 1.0 / L, i2 = i1 * i1;
+        return { p[0]*q[0]*r[0],
+                 p[1]*q[0]*r[0]*i1, p[0]*q[1]*r[0]*i1, p[0]*q[0]*r[1]*i1,
+                 p[2]*q[0]*r[0]*i2, p[1]*q[1]*r[0]*i2, p[1]*q[0]*r[1]*i2,
+                 p[0]*q[2]*r[0]*i2, p[0]*q[1]*r[1]*i2, p[0]*q[0]*r[2]*i2 };
+    }
+
+private:
+    /// A 1-D polynomial and its first two derivatives.
+    std::array<double,3> horner(double const* c, double s) const {
+        double v = 0.0, d1 = 0.0, d2 = 0.0;
+        for (int n = degree; n >= 0; --n) {
+            d2 = d2 * s + 2.0 * d1;
+            d1 = d1 * s + v;
+            v  = v  * s + c[n];
+        }
+        return {v, d1, d2};
+    }
+};
+
+/// Run the Hessian kernel of `interp` on variable slot 0 at `queries`.
+template <typename Interp>
+std::vector<jet_t> sample_jets(Interp& interp, query_set_t const& queries) {
+    using namespace grace;
+    interp.compute_weights(queries.points, queries.ipoints, queries.icells);
+
+    Kokkos::View<double**,  default_space> val("jet_val",  0, 0);
+    Kokkos::View<double***, default_space> grd("jet_grad", 0, 0, 0);
+    Kokkos::View<double***, default_space> hsn("jet_hess", 0, 0, 0);
+    interp.interpolate_with_hessian(variable_list::get().getstate(),
+                                    std::vector<int>{0}, val, grd, hsn);
+
+    auto val_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), val);
+    auto grd_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), grd);
+    auto hsn_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), hsn);
+
+    std::vector<jet_t> jets(queries.ipoints.size());
+    for (size_t i = 0; i < jets.size(); ++i) {
+        jets[i][0] = val_h(i,0);
+        for (int d = 0; d < 3; ++d) jets[i][1 + d] = grd_h(i,0,d);
+        for (int d = 0; d < 6; ++d) jets[i][4 + d] = hsn_h(i,0,d);
+    }
+    return jets;
+}
+
+}  // namespace
+
+TEMPLATE_TEST_CASE_SIG("grid_interpolator_t<lagrange_smooth>: exact value, "
+                       "gradient and Hessian within any ghost budget",
+                       "[grid_interpolator][lagrange_smooth]",
+                       ((int Order), Order), 4, 6)
+{
+    // Blending two stencils that are each exact for a polynomial of degree
+    // <= Order leaves it exact, derivatives included: the blend's own
+    // derivatives multiply the difference of the two, which is zero. So the
+    // interpolant must reproduce such a polynomial to round-off -- both where
+    // the blend is used and where, short of ghost cells, it falls back to a
+    // single inward-shifted stencil. The NaN fence turns any read beyond the
+    // budget into a failure.
+    using namespace grace;
+    DECLARE_GRID_EXTENTS;
+    REQUIRE(nq > 0);
+
+    product_polynomial_t const f{Order, get_param<double>("amr", "xmax")};
+
+    for (int valid_gz = 1; valid_gz <= static_cast<int>(ngz); ++valid_gz) {
+        fill_state_with_polynomial_and_nan_fence(
+            0, valid_gz, [&f](double x, double y, double z) { return f(x,y,z)[0]; });
+
+        grid_interpolator_t<poly_kind::lagrange_smooth, Order> interp(valid_gz);
+
+        // Both signs: they select the two halves of a cell, which blend with
+        // different neighbours.
+        for (auto const& offset : {offset_pos, offset_neg}) {
+            auto const queries = build_x_row_queries(/*test_q=*/0, offset);
+            auto const got     = sample_jets(interp, queries);
+
+            for (size_t i = 0; i < got.size(); ++i) {
+                auto const& x = queries.points[queries.ipoints[i]].second;
+                auto const want = f(x[0], x[1], x[2]);
+                INFO("order " << Order << ", valid_gz " << valid_gz << ", cell "
+                     << i << ", offset " << offset[0]);
+                for (int c = 0; c < 10; ++c) {
+                    INFO("jet entry " << c << " (derivative order "
+                         << jet_order[c] << ")");
+                    double const tol = jet_order[c] == 0 ? 1e-10
+                                     : jet_order[c] == 1 ? 1e-9 : 1e-8;
+                    REQUIRE_THAT(got[i][c], Catch::Matchers::WithinAbs(want[c], tol));
+                }
+            }
+        }
+    }
+}
+
+namespace {
+
+/// A function that is not a polynomial, with about ten cells of quadrant 0 per
+/// wavelength: coarse enough that the interpolation error, and with it the
+/// jump of plain Lagrange at a cell face, is far above round-off.
+struct wave_t {
+    double k;   ///< wavenumber, 0.6 / dx
+
+    wave_t() {
+        auto& coords = grace::coordinate_system::get();
+        double const dx =
+              coords.get_physical_coordinates({1, 0, 0}, 0, {0.5,0.5,0.5}, false)[0]
+            - coords.get_physical_coordinates({0, 0, 0}, 0, {0.5,0.5,0.5}, false)[0];
+        k = 0.6 / dx;
+    }
+    double operator()(double x, double y, double z) const {
+        return std::sin(k*x + 0.3) * std::cos(k*y - 0.2) * std::sin(k*z + 0.5);
+    }
+    /// A jet entry in units of the function's own scale, k^(derivative order).
+    double scaled(double v, int entry) const {
+        return v / std::pow(k, jet_order[entry]);
+    }
+};
+
+}  // namespace
+
+TEMPLATE_TEST_CASE_SIG("grid_interpolator_t<lagrange_smooth>: value, gradient "
+                       "and Hessian are continuous, where plain Lagrange jumps",
+                       "[grid_interpolator][lagrange_smooth]",
+                       ((int Order), Order), 4, 6)
+{
+    // The point of the smooth variant. Within a block the interpolant changes
+    // form in two places: at a cell face, where a query passes from one cell's
+    // window to the next, and at a cell centre, where the pair of stencils
+    // being blended changes. Sample either side of both. Plain Lagrange
+    // switches stencil at the faces and differs across them by its
+    // interpolation error; the smooth interpolant must not.
+    using namespace grace;
+    DECLARE_GRID_EXTENTS;
+    REQUIRE(nq > 0);
+    REQUIRE(nx > 1);
+
+    wave_t const f;
+
+    // Offsets are in units of dx, so two samples either side of a point are
+    // 2 * delta * dx apart and f itself changes by ~ 2 * delta * k dx.
+    double const delta = 1e-8;
+    auto row = [&](double x_offset) {
+        return build_x_row_queries(/*test_q=*/0,
+                                   {x_offset, offset_pos[1], offset_pos[2]});
+    };
+    auto const below_face   = row( 0.5 - delta);   // top of cell i
+    auto const above_face   = row(-0.5 + delta);   // bottom of cell i
+    auto const below_centre = row(-delta);
+    auto const above_centre = row( delta);
+
+    // Largest difference between a[i] and b[i + shift] over the row and the
+    // ten outputs.
+    auto max_jump = [&](std::vector<jet_t> const& a, std::vector<jet_t> const& b,
+                        size_t shift) {
+        double worst = 0.0;
+        for (size_t i = 0; i + shift < a.size(); ++i)
+            for (int c = 0; c < 10; ++c)
+                worst = std::max(worst,
+                                 std::abs(f.scaled(a[i][c] - b[i + shift][c], c)));
+        return worst;
+    };
+
+    for (int valid_gz = 1; valid_gz <= static_cast<int>(ngz); ++valid_gz) {
+        fill_state_with_polynomial_and_nan_fence(0, valid_gz, f);
+
+        grid_interpolator_t<poly_kind::lagrange_smooth, Order> smooth(valid_gz);
+        grid_interpolator_t<poly_kind::lagrange,        Order> plain(valid_gz);
+
+        // The top of cell i meets the bottom of cell i + 1.
+        double const face_smooth = max_jump(sample_jets(smooth, below_face),
+                                            sample_jets(smooth, above_face), 1);
+        double const face_plain  = max_jump(sample_jets(plain,  below_face),
+                                            sample_jets(plain,  above_face), 1);
+        double const centre_smooth = max_jump(sample_jets(smooth, below_centre),
+                                              sample_jets(smooth, above_centre), 0);
+
+        INFO("order " << Order << ", valid_gz " << valid_gz << ": jump at faces "
+             << face_smooth << " smooth, " << face_plain << " plain; at centres "
+             << centre_smooth << " smooth");
+        REQUIRE(face_smooth   < 1e-6);
+        REQUIRE(centre_smooth < 1e-6);
+        // The control: at this resolution switching stencils does show.
+        REQUIRE(face_plain > 100.0 * face_smooth);
+    }
+}
+
+TEMPLATE_TEST_CASE_SIG("grid_interpolator_t<lagrange_smooth>: gradient and "
+                       "Hessian are the derivatives of the interpolant",
+                       "[grid_interpolator][lagrange_smooth]",
+                       ((int Order), Order), 4, 6)
+{
+    // A solver differentiates through the samples, so the gradient returned
+    // must be the gradient of the value field returned, and the Hessian that
+    // of the gradient -- inside the blend too, where both pick up terms from
+    // the derivatives of the blending function. Exactness on polynomials
+    // cannot see those terms (they multiply the difference of two stencils
+    // that agree), so compare against central differences of the interpolant
+    // itself, on a function that is not a polynomial.
+    using namespace grace;
+    DECLARE_GRID_EXTENTS;
+    REQUIRE(nq > 0);
+
+    wave_t const f;
+
+    // Step in units of dx. Truncation ~ (eps k dx)^2 / 6 ~ 6e-10 relative,
+    // round-off ~ 1e-16 / (eps k dx) ~ 2e-12.
+    double const eps = 1e-4;
+
+    // Packed Hessian index of (d, e).
+    constexpr int hess_index[3][3] = {{4, 5, 6}, {5, 7, 8}, {6, 8, 9}};
+
+    int const valid_gz = static_cast<int>(ngz);
+    fill_state_with_polynomial_and_nan_fence(0, valid_gz, f);
+    grid_interpolator_t<poly_kind::lagrange_smooth, Order> interp(valid_gz);
+
+    for (auto const& offset : {offset_pos, offset_neg}) {
+        auto const queries = build_x_row_queries(/*test_q=*/0, offset);
+        auto const here    = sample_jets(interp, queries);
+        double const dx = queries.points[1].second[0] - queries.points[0].second[0];
+
+        for (int d = 0; d < 3; ++d) {
+            auto plus = offset, minus = offset;
+            plus[d]  += eps;
+            minus[d] -= eps;
+            auto const up = sample_jets(interp, build_x_row_queries(0, plus));
+            auto const dn = sample_jets(interp, build_x_row_queries(0, minus));
+
+            for (size_t i = 0; i < here.size(); ++i) {
+                INFO("order " << Order << ", cell " << i << ", offset "
+                     << offset[0] << ", differentiating along axis " << d);
+                auto diff = [&](int entry) {
+                    return (up[i][entry] - dn[i][entry]) / (2.0 * eps * dx);
+                };
+                // d/dx_d of the value is the gradient ...
+                REQUIRE_THAT(f.scaled(here[i][1 + d], 1 + d),
+                    Catch::Matchers::WithinAbs(f.scaled(diff(0), 1 + d), 1e-7));
+                // ... and d/dx_d of the gradient is the Hessian.
+                for (int e = 0; e < 3; ++e) {
+                    int const h = hess_index[d][e];
+                    REQUIRE_THAT(f.scaled(here[i][h], h),
+                        Catch::Matchers::WithinAbs(f.scaled(diff(1 + e), h), 1e-7));
+                }
+            }
         }
     }
 }

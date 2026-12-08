@@ -240,15 +240,14 @@ TEST_CASE("Invariant coordinate spans [-1, 1] and averages to zero",
 
 TEST_CASE("AKV eigensolve cost is recorded against l_max", "[killing_vector]") {
     // The solve is a dense symmetric generalised eigenproblem of size
-    // n = (l_max+1)^2 - 1 by cyclic Jacobi: O(n^3) per sweep, so O(l_max^6),
-    // and replicated on every rank. It is negligible at l_max = 8 and becomes
-    // the dominant cost of a find beyond about l_max = 11 -- which is why the
-    // manager warns there.
+    // n = (l_max+1)^2 - 1: O(n^3), so O(l_max^6), and replicated on every
+    // rank. It is negligible at l_max = 8 and grows steeply from there --
+    // which is why the manager warns at high l_max, using the constant this
+    // measures.
     //
-    // Only the lowest eigenpair is wanted, so shift-invert inverse iteration
-    // on the existing LU would be roughly ten times cheaper. That is not
-    // implemented; this pins what it would be replacing, and fails if the
-    // scaling silently gets worse.
+    // Only the lowest eigenpair is wanted, so finding just that one would be
+    // cheaper still. That is not implemented; this pins the cost of the full
+    // decomposition, and fails if the scaling silently gets worse.
     kerr_schild_geometry_t ks(1.0, 0.6);
 
     auto time_at = [&](int l_max) {

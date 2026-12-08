@@ -132,17 +132,50 @@ public:
 
     /// Evaluate h at a single arbitrary (theta, phi) from coefficients.
     double evaluate_single(const double* a, double th, double ph) const {
+        double val;
+        evaluate_ring(a, th, &ph, 1, &val);
+        return val;
+    }
+
+    /// Evaluate h at one theta and `n` arbitrary values of phi.
+    ///
+    /// Off the collocation grid the cost is the Legendre recursion and its
+    /// normalisation, which depend on theta alone. Here they are done once
+    /// for the ring and the sum over l collapsed with them,
+    ///
+    ///     h(theta, phi) = sum_m ( C_m cos(m phi) + S_m sin(m phi) ),
+    ///
+    /// leaving O(l_max) work per point -- so sampling h on a
+    /// (theta, phi) product grid should go ring by ring rather than through
+    /// evaluate_single() point by point.
+    void evaluate_ring(const double* a, double th,
+                       const double* ph, int n, double* out) const {
         auto [P, norm] = compute_legendre_and_norm(th);
-        double val = 0;
+
+        std::vector<double> C(l_max_ + 1, 0.0), S(l_max_ + 1, 0.0);
         for (int l = 0; l <= l_max_; ++l) {
-            val += a[coeff_index(l, 0, false)] * norm[l][0] * P[l][0];
+            C[0] += a[coeff_index(l, 0, false)] * norm[l][0] * P[l][0];
             for (int m = 1; m <= l; ++m) {
                 double Nlm = norm[l][m] * P[l][m];
-                val += a[coeff_index(l, m, false)] * Nlm * std::cos(m * ph);
-                val += a[coeff_index(l, m, true)]  * Nlm * std::sin(m * ph);
+                C[m] += a[coeff_index(l, m, false)] * Nlm;
+                S[m] += a[coeff_index(l, m, true)]  * Nlm;
             }
         }
-        return val;
+
+        for (int i = 0; i < n; ++i) {
+            // cos(m phi) and sin(m phi) by rotating through phi m times: two
+            // trigonometric calls per point instead of 2 l_max.
+            double const c1 = std::cos(ph[i]), s1 = std::sin(ph[i]);
+            double cm = 1.0, sm = 0.0;
+            double val = C[0];
+            for (int m = 1; m <= l_max_; ++m) {
+                double const c = cm * c1 - sm * s1;
+                sm = sm * c1 + cm * s1;
+                cm = c;
+                val += C[m] * cm + S[m] * sm;
+            }
+            out[i] = val;
+        }
     }
 
     /// Inverse transform: a_lm = integral of f * Y_lm dOmega via quadrature.

@@ -163,17 +163,17 @@ horizon_manager_impl_t::horizon_manager_impl_t() {
         }
 
         // The approximate-Killing-vector solve is a dense symmetric generalised
-        // eigenproblem of size n = (l_max+1)^2 - 1, solved by cyclic Jacobi:
-        // O(n^3) per sweep, and replicated on every rank. The constant below is
-        // measured, not estimated -- 3.5 ms at l_max = 8 and 21 ms at l_max = 12
-        // on an M1, which is 4.4e-9 * n^3 (see the scaling test in
-        // test_killing_vector.cpp). It is negligible at l_max = 8 and becomes
-        // the dominant cost of a find around l_max = 16, so make it visible
-        // rather than surprising.
+        // eigenproblem of size n = (l_max+1)^2 - 1: O(n^3), so O(l_max^6), and
+        // replicated on every rank. The constant below is measured, not
+        // estimated -- 0.7 ms at l_max = 8, 6.5 ms at l_max = 12, 32 ms at
+        // l_max = 16 and 0.12 s at l_max = 20 on an Apple M5, which is
+        // 1.4e-9 * n^3 (see the scaling test in test_killing_vector.cpp). It is
+        // negligible at l_max = 8 and grows steeply, so make it visible rather
+        // than surprising.
         {
             int const    lm  = entry->surface.basis().l_max();
             double const n   = static_cast<double>((lm + 1) * (lm + 1) - 1);
-            double const est = 4.4e-9 * n * n * n;   // seconds, measured fit
+            double const est = 1.4e-9 * n * n * n;   // seconds, measured fit
             if (est > 0.1 && parallel::mpi_comm_rank() == 0) {
                 GRACE_WARN("AH [{}]: l_max = {} makes the quasi-local Killing-"
                            "vector eigensolve about {:.2f} s per find, which "

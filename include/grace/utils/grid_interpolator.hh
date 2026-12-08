@@ -173,6 +173,42 @@ struct grid_interpolator_t;
 // Order+1, halo width (Order+1)/2.
 //=========================================================================
 
+namespace detail {
+
+/**
+ * @brief Lagrange basis on the uniform nodes 0..Order at position `s` (in node
+ *        units): value, d/ds and d2/ds2 into w, w1, w2 [0..Order].
+ *
+ *     L_a(s) = prod_{j != a} (s - j) / prod_{j != a} (a - j)
+ *
+ * The numerator q is built one factor f = s - j at a time, carrying its
+ * derivatives along by the product rule,
+ *
+ *     (q f)'' = q'' f + 2 q' ,     (q f)' = q' f + q .
+ *
+ * No division by (s - j) appears, so unlike a differentiated barycentric form
+ * this stays accurate right at the nodes. O(Order^2) for all three.
+ */
+template <int Order>
+inline void lagrange_basis_1d(double s, double* w, double* w1, double* w2) {
+    for (int a = 0; a <= Order; ++a) {
+        double denom = 1.0, q = 1.0, q1 = 0.0, q2 = 0.0;
+        for (int j = 0; j <= Order; ++j) {
+            if (j == a) continue;
+            double const f = s - j;
+            q2 = q2 * f + 2.0 * q1;
+            q1 = q1 * f + q;
+            q  = q  * f;
+            denom *= static_cast<double>(a - j);
+        }
+        w [a] = q  / denom;
+        w1[a] = q1 / denom;
+        w2[a] = q2 / denom;
+    }
+}
+
+}  // namespace detail
+
 /**
  * @brief Per-query barycentric weights for Lagrange interpolation of given
  *        order (Order+1 weights per axis).
@@ -293,51 +329,65 @@ struct grid_interpolator_t<poly_kind::lagrange, Order> {
         auto iweights   = interp_weights;
         auto istencils  = interp_stencils;
 
+        // The weights are a tensor product, so the triple sum factorises: the
+        // x sums are formed once per (j,k) line and reused by every output
+        // that shares them, instead of each of the ten outputs multiplying
+        // out its own weight at each of the (Order+1)^3 nodes. x is the
+        // innermost loop because the state is LayoutLeft, which makes that
+        // line contiguous in memory.
+        //
+        //     sx_m = sum_i a_m(i) f(i,j,k)          m = x-derivative order
+        //     t_mn = sum_j b_n(j) sx_m              n = y-derivative order
+        //     out  = sum_k c_l(k) t_mn              l = z-derivative order
         MDRangePolicy<Rank<2>> policy({0,0}, {npoints, static_cast<long>(nvars)});
         parallel_for(
             GRACE_EXECUTION_TAG("IO", "interp_lagrange_hessian"),
             policy,
             KOKKOS_LAMBDA (int const& ip, int const& iv) {
                 auto const& cell = icells(ip);
+                auto const& w    = iweights(ip);
                 auto q  = cell.q;
-                auto w  = iweights(ip);
                 auto u  = subview(data, ALL(), ALL(), ALL(), var_idx(iv), q);
-                int bx = istencils(ip,0);
-                int by = istencils(ip,1);
-                int bz = istencils(ip,2);
 
                 constexpr int H = stencil_half;
+                int const i0 = static_cast<int>(ngz + cell.i) - H + istencils(ip,0);
+                int const j0 = static_cast<int>(ngz + cell.j) - H + istencils(ip,1);
+                int const k0 = static_cast<int>(ngz + cell.k) - H + istencils(ip,2);
 
                 double val = 0.0;
                 double g[3]  = {0.0, 0.0, 0.0};
                 double hh[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
-                for (int i = 0; i < Order+1; ++i) {
-                    int const ic = static_cast<int>(ngz + cell.i) + i - H + bx;
+                for (int k = 0; k < Order+1; ++k) {
+                    double t00 = 0.0, t10 = 0.0, t20 = 0.0,
+                           t01 = 0.0, t11 = 0.0, t02 = 0.0;
                     for (int j = 0; j < Order+1; ++j) {
-                        int const jc = static_cast<int>(ngz + cell.j) + j - H + by;
-                        for (int k = 0; k < Order+1; ++k) {
-                            int const kc = static_cast<int>(ngz + cell.k) + k - H + bz;
-                            double const f = u(ic,jc,kc);
-
-                            double const a0 = w.w [i][0], b0 = w.w [j][1], c0 = w.w [k][2];
-                            double const a1 = w.w1[i][0], b1 = w.w1[j][1], c1 = w.w1[k][2];
-                            double const a2 = w.w2[i][0], b2 = w.w2[j][1], c2 = w.w2[k][2];
-
-                            val  += a0 * b0 * c0 * f;
-
-                            g[0] += a1 * b0 * c0 * f;
-                            g[1] += a0 * b1 * c0 * f;
-                            g[2] += a0 * b0 * c1 * f;
-
-                            hh[0] += a2 * b0 * c0 * f;   // xx
-                            hh[1] += a1 * b1 * c0 * f;   // xy
-                            hh[2] += a1 * b0 * c1 * f;   // xz
-                            hh[3] += a0 * b2 * c0 * f;   // yy
-                            hh[4] += a0 * b1 * c1 * f;   // yz
-                            hh[5] += a0 * b0 * c2 * f;   // zz
+                        double sx0 = 0.0, sx1 = 0.0, sx2 = 0.0;
+                        for (int i = 0; i < Order+1; ++i) {
+                            double const f = u(i0 + i, j0 + j, k0 + k);
+                            sx0 += w.w [i][0] * f;
+                            sx1 += w.w1[i][0] * f;
+                            sx2 += w.w2[i][0] * f;
                         }
+                        double const b0 = w.w[j][1], b1 = w.w1[j][1], b2 = w.w2[j][1];
+                        t00 += b0 * sx0;  t10 += b0 * sx1;  t20 += b0 * sx2;
+                        t01 += b1 * sx0;  t11 += b1 * sx1;
+                        t02 += b2 * sx0;
                     }
+                    double const c0 = w.w[k][2], c1 = w.w1[k][2], c2 = w.w2[k][2];
+
+                    val   += c0 * t00;
+
+                    g[0]  += c0 * t10;
+                    g[1]  += c0 * t01;
+                    g[2]  += c1 * t00;
+
+                    hh[0] += c0 * t20;   // xx
+                    hh[1] += c0 * t11;   // xy
+                    hh[2] += c1 * t10;   // xz
+                    hh[3] += c0 * t02;   // yy
+                    hh[4] += c1 * t01;   // yz
+                    hh[5] += c2 * t00;   // zz
                 }
 
                 out(ip,iv) = val;
@@ -440,21 +490,11 @@ struct grid_interpolator_t<poly_kind::lagrange, Order> {
                 // Basis derivatives.
                 //
                 // Differentiating the barycentric form above is ill-conditioned
-                // as the query approaches a node, so the derivatives are built
-                // from the product form in the local uniform coordinate
-                // s = (x - x_node0)/dx, where the nodes sit at integers
-                // 0..Order:
-                //
-                //     L_i(s)   = prod_{j!=i} (s-j)            / D_i
-                //     L_i'(s)  = sum_k prod_{j!=i,k} (s-j)    / D_i
-                //     L_i''(s) = sum_k sum_{m!=k} prod_{j!=i,k,m} (s-j) / D_i
-                //
-                // with D_i = prod_{j!=i} (i-j). No division by (s-j) appears,
-                // so this stays accurate right at the nodes. At Order = 4 it is
-                // a few hundred flops per point per axis, on the host, once.
+                // as the query approaches a node, so the derivatives come from
+                // the product form instead (detail::lagrange_basis_1d), in the
+                // local uniform coordinate s = (x - x_node0)/dx where the nodes
+                // sit at the integers 0..Order.
                 {
-                    // Position of the query in units of dx, measured from the
-                    // first stencil node.
                     int const off0 = 0 - H + bias[idir];
                     int const off1 = 1 - H + bias[idir];
                     std::array<size_t,3> ijk0{{
@@ -483,29 +523,13 @@ struct grid_interpolator_t<poly_kind::lagrange, Order> {
                     double const inv_dx  = 1.0 / dx_phys;
                     double const inv_dx2 = inv_dx * inv_dx;
 
+                    // The values keep the barycentric weights from above;
+                    // only the two derivatives are taken from here.
+                    double v[Order+1], d1[Order+1], d2[Order+1];
+                    detail::lagrange_basis_1d<Order>(sq, v, d1, d2);
                     for (int ic = 0; ic < Order+1; ++ic) {
-                        double denom = 1.0;
-                        for (int j = 0; j < Order+1; ++j)
-                            if (j != ic) denom *= static_cast<double>(ic - j);
-
-                        double d1 = 0.0, d2 = 0.0;
-                        for (int k = 0; k < Order+1; ++k) {
-                            if (k == ic) continue;
-                            double prod1 = 1.0;
-                            for (int j = 0; j < Order+1; ++j)
-                                if (j != ic && j != k) prod1 *= (sq - j);
-                            d1 += prod1;
-
-                            for (int m = 0; m < Order+1; ++m) {
-                                if (m == ic || m == k) continue;
-                                double prod2 = 1.0;
-                                for (int j = 0; j < Order+1; ++j)
-                                    if (j != ic && j != k && j != m) prod2 *= (sq - j);
-                                d2 += prod2;
-                            }
-                        }
-                        iweights.w1[ic][idir] = d1 * inv_dx  / denom;
-                        iweights.w2[ic][idir] = d2 * inv_dx2 / denom;
+                        iweights.w1[ic][idir] = d1[ic] * inv_dx;
+                        iweights.w2[ic][idir] = d2[ic] * inv_dx2;
                     }
                 }
             }
@@ -668,8 +692,8 @@ struct grid_interpolator_t<poly_kind::lagrange_smooth, Order>
                     double const t = u - static_cast<double>(L);   // in [0,1)
                     double B[W] = {}, B1[W] = {}, B2[W] = {};
                     // P_L on window nodes 0..Order, P_{L+1} on 1..Order+1.
-                    lagrange_basis_1d(t + R,       A, A1, A2);
-                    lagrange_basis_1d(t + R - 1.0, B + 1, B1 + 1, B2 + 1);
+                    detail::lagrange_basis_1d<Order>(t + R,       A, A1, A2);
+                    detail::lagrange_basis_1d<Order>(t + R - 1.0, B + 1, B1 + 1, B2 + 1);
 
                     double const s   = t*t*t * (t * (6.0*t - 15.0) + 10.0);
                     double const s1  = 30.0 * t*t * (t - 1.0)*(t - 1.0);
@@ -695,8 +719,8 @@ struct grid_interpolator_t<poly_kind::lagrange_smooth, Order>
                         << " (cell=" << c << ", n=" << n
                         << ", _valid_gz=" << gz << ").");
                     int const off = static_cast<int>(lo - wstart);   // 0 or 1
-                    lagrange_basis_1d(u - static_cast<double>(lo),
-                                      A + off, A1 + off, A2 + off);
+                    detail::lagrange_basis_1d<Order>(u - static_cast<double>(lo),
+                                                     A + off, A1 + off, A2 + off);
                     bias[d] = static_cast<int>(wstart + H);
                 }
 
@@ -714,38 +738,6 @@ struct grid_interpolator_t<poly_kind::lagrange_smooth, Order>
         deep_copy_vec_to_const_view(this->intersected_cells, icells);
         deep_copy_vec_to_const_2D_view(this->interp_stencils, this->stencils);
         deep_copy_vec_to_const_view(this->interp_weights, this->weights);
-    }
-
-private:
-    /// Order-`Order` Lagrange basis on the nodes 0..Order, at position `s` in
-    /// node units: value, d/ds and d2/ds2 into w[0..Order]. Product form, so
-    /// it stays accurate at and between the nodes alike.
-    static void lagrange_basis_1d(double s, double* w, double* w1, double* w2) {
-        for (int a = 0; a <= Order; ++a) {
-            double denom = 1.0, v = 1.0, d1 = 0.0, d2 = 0.0;
-            for (int j = 0; j <= Order; ++j) {
-                if (j == a) continue;
-                denom *= static_cast<double>(a - j);
-                v     *= (s - j);
-            }
-            for (int k = 0; k <= Order; ++k) {
-                if (k == a) continue;
-                double p1 = 1.0;
-                for (int j = 0; j <= Order; ++j)
-                    if (j != a && j != k) p1 *= (s - j);
-                d1 += p1;
-                for (int m = 0; m <= Order; ++m) {
-                    if (m == a || m == k) continue;
-                    double p2 = 1.0;
-                    for (int j = 0; j <= Order; ++j)
-                        if (j != a && j != k && j != m) p2 *= (s - j);
-                    d2 += p2;
-                }
-            }
-            w [a] = v  / denom;
-            w1[a] = d1 / denom;
-            w2[a] = d2 / denom;
-        }
     }
 };
 

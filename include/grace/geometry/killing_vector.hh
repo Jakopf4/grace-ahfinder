@@ -330,12 +330,14 @@ inline akv_result_t approximate_killing_vector(
     {
         int const nth = 4 * b.n_theta() + 1;
         int const nph = 4 * b.n_phi();
+        std::vector<double> ph(nph), ring(nph);
+        for (int j = 0; j < nph; ++j) ph[j] = 2.0 * M_PI * j / nph;
+
         double zmin =  1e300, zmax = -1e300;
         for (int i = 0; i < nth; ++i) {
             double const th = M_PI * (i + 0.5) / nth;
-            for (int j = 0; j < nph; ++j) {
-                double const ph = 2.0 * M_PI * j / nph;
-                double const v = b.evaluate_single(a.data(), th, ph);
+            b.evaluate_ring(a.data(), th, ph.data(), nph, ring.data());
+            for (double const v : ring) {
                 zmin = std::min(zmin, v);
                 zmax = std::max(zmax, v);
             }
@@ -439,16 +441,20 @@ inline akv_result_t approximate_killing_vector(
  * because there a coordinate rotation *is* the Killing vector; on a distorted
  * horizon they part company and this one is the meaningful number -- provided
  * `killing_defect` is small.
+ *
+ * @param akv The Killing vector, from approximate_killing_vector(). Taken
+ *            rather than solved for here because that solve is an
+ *            eigenproblem of size (l_max+1)^2 - 1 -- by far the costliest step
+ *            of the horizon diagnostics -- and a caller that also wants the
+ *            field itself (for the multipoles, or for output) already has it.
  */
 inline horizon_spin_akv_t horizon_spin_akv(
     strahlkoerper_t const& surface,
     std::vector<adm_point_t> const& geom,
-    std::vector<surface_point_geometry_t> const& sg,
+    akv_result_t const& akv,
     double m_irr)
 {
     horizon_spin_akv_t out;
-
-    auto const akv = approximate_killing_vector(surface, geom, sg);
     if (!akv.found) return out;
 
     out.valid          = true;
@@ -462,6 +468,17 @@ inline horizon_spin_akv_t horizon_spin_akv(
         if (m2 > 0.0) out.dimensionless = std::abs(out.J) / m2;
     }
     return out;
+}
+
+/// As above, solving for the Killing vector first.
+inline horizon_spin_akv_t horizon_spin_akv(
+    strahlkoerper_t const& surface,
+    std::vector<adm_point_t> const& geom,
+    std::vector<surface_point_geometry_t> const& sg,
+    double m_irr)
+{
+    return horizon_spin_akv(surface, geom,
+                            approximate_killing_vector(surface, geom, sg), m_irr);
 }
 
 }  // namespace grace

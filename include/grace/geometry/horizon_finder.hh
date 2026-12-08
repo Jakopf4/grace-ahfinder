@@ -150,13 +150,16 @@ struct horizon_config_t {
     int    max_growth_iterations = 6;
 
     /// Iterations failing to improve on the best max|P Theta| so far by
-    /// `stall_factor` before declaring the solve stalled. Against the best,
-    /// not the previous iterate, so that a two-cycle -- Newton bouncing across
-    /// a step in the data -- stalls instead of resetting the count on every
-    /// downswing. On max|P Theta|, not max|Theta|, because that is what Newton
-    /// reduces; max|Theta| has a data floor a transient iterate can dip below. Without this a solve that reaches its resolution floor in
-    /// three steps burns every remaining iteration bouncing there and then
-    /// reports failure -- which is both wasteful and misleading.
+    /// `stall_factor` before declaring the solve stalled. Without this a solve
+    /// that reaches its resolution floor in three steps burns every remaining
+    /// iteration bouncing there and then reports failure -- which is both
+    /// wasteful and misleading.
+    ///
+    /// Against the best, not the previous iterate, so that a two-cycle --
+    /// Newton bouncing across a step in the data -- stalls instead of
+    /// resetting the count on every downswing. On max|P Theta|, not
+    /// max|Theta|, because that is what Newton reduces; max|Theta| has a data
+    /// floor a transient iterate can dip below.
     ///
     /// Two rather than four: with a tolerance below the achievable floor -- the
     /// normal case once the grid, not the solver, is the limit -- *every* solve
@@ -346,9 +349,10 @@ inline horizon_result_t find_horizon(
         std::vector<double>      theta_vals;
     } best;
 
-    int    no_progress_streak    = 0;
-    double streak_start_residual = std::numeric_limits<double>::infinity();
-    double initial_mean_h    = -1.0;
+    int    no_progress_streak     = 0;
+    /// Best max|P Theta| when the current run of non-improvement began.
+    double streak_start_projected = std::numeric_limits<double>::infinity();
+    double initial_mean_h         = -1.0;
 
     double const* Ym      = b.Y_matrix();
     double const* dYth    = b.dY_dth_matrix();
@@ -400,7 +404,8 @@ inline horizon_result_t find_horizon(
         // max|Theta|, which is what the tolerance has always meant; whether
         // Newton is still making progress is judged on this (see the streak
         // below). One analysis and one synthesis, O(np * nc) -- small next to
-        // the Jacobian assembly below, which is O(np * nc^2).
+        // the Jacobian assembly below, which is O(np * nc^2). The analysis,
+        // theta_lm, is also the right-hand side of the Newton step.
         {
             b.inverse(theta_vals.data(), theta_lm.data());
             double max_proj = 0.0;
@@ -439,14 +444,15 @@ inline horizon_result_t find_horizon(
 
         // One streak, two verdicts.
         //
-        // These cannot be two independent tests: `max_abs >= previous` implies
-        // `max_abs > stall_factor * previous`, so a growing residual increments
-        // both, and the smaller stall threshold fires first every time. That
-        // made `diverged` unreachable and -- worse -- routed a *growing*
-        // residual into the stall branch, where `stall_accept` could declare it
-        // found. Making them mutually exclusive instead breaks stall detection
-        // the other way: a residual jittering on its noise floor alternates
-        // between the two branches and resets both counters forever.
+        // These cannot be two independent tests: "no smaller than the
+        // reference" implies "above stall_factor times the reference", so a
+        // growing residual increments both, and the smaller stall threshold
+        // fires first every time. That made `diverged` unreachable and --
+        // worse -- routed a *growing* residual into the stall branch, where
+        // `stall_accept` could declare it found. Making them mutually
+        // exclusive instead breaks stall detection the other way: a residual
+        // jittering on its noise floor alternates between the two branches and
+        // resets both counters forever.
         //
         // So count non-improvement once, remembering where the run of it
         // started, and let *proximity to a horizon* decide what the run means.
@@ -494,7 +500,7 @@ inline horizon_result_t find_horizon(
         }
 
         if (no_progress) {
-            if (no_progress_streak == 0) streak_start_residual = best_before;
+            if (no_progress_streak == 0) streak_start_projected = best_before;
             ++no_progress_streak;
 
             // Theta has dimensions of 1/length and a generic surface has
@@ -521,7 +527,7 @@ inline horizon_result_t find_horizon(
             // the occasional uphill step -- and then classify by which way the
             // residual actually went over the run.
             if (no_progress_streak >= cfg.max_growth_iterations) {
-                res.status = (progress > streak_start_residual)
+                res.status = (progress > streak_start_projected)
                            ? horizon_status_t::diverged
                            : horizon_status_t::stalled;
                 break;
@@ -606,7 +612,7 @@ inline horizon_result_t find_horizon(
         // Chain onto the coefficients and project:
         //     M_{p,c}   = sum_m  sens_{p,m}  dY^{(m)}_{p,c}
         //     J_{c,c'}  = sum_p  w_p Y_{p,c} M_{p,c'}
-        //     r_c       = sum_p  w_p Y_{p,c} Theta_p
+        //     r_c       = sum_p  w_p Y_{p,c} Theta_p     (= theta_lm, above)
         //-------------------------------------------------------------------
         std::vector<double> M(static_cast<std::size_t>(np) * nc);
         for (int p = 0; p < np; ++p) {
@@ -623,7 +629,8 @@ inline horizon_result_t find_horizon(
         }
 
         std::vector<double> J(static_cast<std::size_t>(nc) * nc, 0.0);
-        std::vector<double> rhs(nc, 0.0);
+        std::vector<double> rhs(nc);
+        for (int c = 0; c < nc; ++c) rhs[c] = -theta_lm[c];   // solve J da = -r
 
         for (int it = 0; it < b.n_theta(); ++it)
             for (int ip = 0; ip < b.n_phi(); ++ip) {
@@ -632,7 +639,6 @@ inline horizon_result_t find_horizon(
                 std::size_t const row = static_cast<std::size_t>(p) * nc;
                 for (int c = 0; c < nc; ++c) {
                     double const wY = w * Ym[row + c];
-                    rhs[c] -= wY * theta_vals[p];       // solve J da = -r
                     for (int cp = 0; cp < nc; ++cp)
                         J[static_cast<std::size_t>(c) * nc + cp] += wY * M[row + cp];
                 }
@@ -732,7 +738,7 @@ inline horizon_result_t find_horizon(
             auto const akv = approximate_killing_vector(surface, geom, sg);
             if (akv.found) {
                 res.fields.zeta.assign(akv.zeta.begin(), akv.zeta.end());
-                res.spin_akv = horizon_spin_akv(surface, geom, sg,
+                res.spin_akv = horizon_spin_akv(surface, geom, akv,
                                                 res.irreducible_mass);
                 res.multipoles = horizon_multipoles(surface, geom, sg, akv,
                                                     res.spin_akv.christodoulou_mass);
