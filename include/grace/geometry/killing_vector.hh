@@ -29,6 +29,17 @@
  * `l(l+1)[l(l+1)/2 - 1]/r^4 > 0`. So the three `l = 1` rotations are the unique
  * minimisers, as they must be.
  *
+ * @par Degenerate spectra
+ * That sanity check is also the method's weak point. The functional sees the
+ * intrinsic metric only, and on a nearly round surface the three rotations
+ * minimise it almost equally: the smallest eigenvalue then belongs to whichever
+ * the noise favoured, and J comes out as the projection of the spin on an
+ * arbitrary axis. Nearly round is the common case, not the exception -- the
+ * horizon of conformally flat initial data, and any Kerr horizon short of high
+ * spin. Eigenvectors that tie within akv_degeneracy_tolerance are therefore
+ * combined into the rotation about the angular-momentum axis, the one choice
+ * among them that the data do determine.
+ *
  * @par Relation to QuasiLocalMeasures
  * QLM's default is not this: it is Wald Killing *transport* around the
  * coordinate equator with a 3x3 monodromy eigensolve, which is serial, assumes
@@ -110,11 +121,17 @@ struct akv_result_t {
     /// trusting a spin computed from this field.
     double killing_defect = 0.0;
 
-    /// Gap to the next eigenvalue. A small gap means the rotation axis is
-    /// poorly determined -- which is not a failure but a statement about the
-    /// surface: a round sphere has three degenerate Killing vectors and no
-    /// preferred axis at all.
+    /// Gap to the next eigenvalue. A small gap means the shape of the surface
+    /// does not determine the rotation axis -- which is not a failure but a
+    /// statement about the surface: a round sphere has three degenerate
+    /// Killing vectors and no preferred axis at all. The axis is then taken
+    /// from the angular momentum instead; see `degenerate_modes`.
     double eigenvalue_gap = 0.0;
+
+    /// How many of the lowest eigenvectors were degenerate within tolerance
+    /// (1 to 3). Above 1, the field is their combination about the
+    /// angular-momentum axis rather than the single least-sheared one.
+    int degenerate_modes = 1;
 };
 
 namespace detail {
@@ -237,16 +254,43 @@ inline double refine_extremum(spherical_harmonic_basis_t const& b, const double*
 }  // namespace detail
 
 /**
+ * @brief How close two eigenvalues must be for the shear functional to count
+ *        as not telling their eigenvectors apart.
+ *
+ * Measured against `12/R^4`, the l = 2 eigenvalue of the round sphere of the
+ * same area: the shear of the first field that is not a rotation at all.
+ *
+ * On that scale a shape separates the rotations only weakly. Exact Kerr splits
+ * them by 2e-4 at chi = 0.3, 4e-3 at chi = 0.6, 0.017 at chi = 0.8 and 0.034
+ * at chi = 0.9; a spheroid flattened by a fraction f, by about 0.2 f^2. Noise
+ * of relative size e in the matrix turns the least-sheared vector towards a
+ * neighbour split by g through an angle ~ e/g, and J loses half its square.
+ * On an evolved horizon at dx = M/16 the gap scattered by 5e-5 between
+ * l_max = 12 and 16 once the data were smooth, and by 1e-3 on fresh initial
+ * data. So below g ~ 1e-3 the bare eigenvector is arbitrary, while at 0.02 it
+ * is good to 3e-6 on smooth data. The line is drawn there: anything rounder
+ * than a chi = 0.82 Kerr horizon is treated as degenerate, which costs an
+ * axisymmetric horizon nothing.
+ */
+inline constexpr double akv_degeneracy_tolerance = 0.02;
+
+/**
  * @brief Solve for the approximate Killing vector of a surface.
  *
  * @param surface Surface to solve on.
  * @param geom    ADM data at its collocation points (needs `ddg`).
  * @param sg      Intrinsic geometry, from surface_geometry().
+ * @param degeneracy_tolerance
+ *                Eigenvalues within this fraction of the l = 2 scale `12/R^4`
+ *                of the smallest count as degenerate with it; see
+ *                akv_degeneracy_tolerance. Zero gives the bare least-sheared
+ *                eigenvector.
  */
 inline akv_result_t approximate_killing_vector(
     strahlkoerper_t const& surface,
     std::vector<adm_point_t> const& geom,
-    std::vector<surface_point_geometry_t> const& sg)
+    std::vector<surface_point_geometry_t> const& sg,
+    double degeneracy_tolerance = akv_degeneracy_tolerance)
 {
     akv_result_t out;
 
@@ -398,12 +442,109 @@ inline akv_result_t approximate_killing_vector(
     std::vector<double> eval, evec;
     if (!generalized_symmetric_eigen(A, B, n, eval, evec)) return out;
 
+    // z, xi^A = eps^{AB} D_B z (with eps^{tp} = 1/sqrt(q)) and its push-forward
+    // phi^i = e^i_A xi^A, for a coefficient vector.
+    std::vector<std::array<std::array<double,3>,2>> tang;
+    surface_tangents(surface, tang);
+
+    auto const fields = [&](std::vector<double> const& coeff,
+                            std::vector<double>& z,
+                            std::vector<std::array<double,2>>& xi,
+                            std::vector<std::array<double,3>>& phi) {
+        z.assign(np, 0.0);
+        for (int p = 0; p < np; ++p) {
+            std::size_t const row = static_cast<std::size_t>(p) * nc;
+            double s = 0.0;
+            for (int c = 0; c < nc; ++c) s += Ym[row + c] * coeff[c];
+            z[p] = s;
+        }
+        std::vector<double> dzt, dzp;
+        detail::angular_derivatives(surface, z, dzt, dzp);
+
+        xi.assign(np, {0.0, 0.0});
+        phi.assign(np, {0.0, 0.0, 0.0});
+        for (int p = 0; p < np; ++p) {
+            double const inv_sq = (sq[p] > 0.0) ? 1.0 / sq[p] : 0.0;
+            xi[p][0] =  dzp[p] * inv_sq;   // xi^theta
+            xi[p][1] = -dzt[p] * inv_sq;   // xi^phi
+            for (int i = 0; i < 3; ++i)
+                phi[p][i] = tang[p][0][i] * xi[p][0] + tang[p][1][i] * xi[p][1];
+        }
+    };
+
     // Smallest eigenvalue: the least-sheared rotational field available.
-    int const best = 0;
-    out.shear_functional = eval[best];
+    out.shear_functional = eval[0];
 
     std::vector<double> a(nc, 0.0);
-    for (int i = 0; i < n; ++i) a[i + 1] = evec[static_cast<std::size_t>(i)*n + best];
+    for (int i = 0; i < n; ++i) a[i + 1] = evec[static_cast<std::size_t>(i)*n];
+
+    //-----------------------------------------------------------------------
+    // Degenerate spectrum: the shape does not single out an axis, the angular
+    // momentum does.
+    //
+    // The shear functional sees the intrinsic metric only. On a round sphere
+    // all three rotations minimise it, and on a nearly round one they differ
+    // by less than the data resolve: the Kerr horizon splits them by only
+    // 4e-3 of the l = 2 eigenvalue at chi = 0.6 (2e-4 at chi = 0.3), and a
+    // conformally flat horizon by less still. Taking "the smallest" then
+    // returns a rotation about whatever axis the noise picked, and J comes
+    // out as the projection of the spin on it -- anything down to zero.
+    //
+    // Among eigenvectors that tie within tolerance, every unit combination is
+    // as good a Killing vector as any other, so the choice is free and is
+    // made by the one thing that does distinguish them: J is linear in the
+    // field, J(c) = sum_k c_k J_k, and is largest for c parallel to (J_k).
+    // That is the rotation about the angular-momentum axis; the combinations
+    // orthogonal to it carry none. The eigenvectors are B-orthonormal, i.e.
+    // equal in integral (Dz).(Dz), which is what makes their J_k comparable.
+    //
+    // For an axisymmetric horizon this changes nothing but the conditioning:
+    // the symmetry already puts all of J on the least-sheared vector, and the
+    // maximum is stationary, so an error in the mixture enters J squared.
+    // A spectrum split by more than the tolerance is left alone.
+    //-----------------------------------------------------------------------
+    {
+        double const R2      = area / (4.0 * M_PI);
+        double const lam_ref = 12.0 / (R2 * R2);
+
+        int m = 1;
+        while (m < std::min(3, n)
+               && eval[m] - eval[0] < degeneracy_tolerance * lam_ref) ++m;
+
+        if (m > 1 && static_cast<int>(geom.size()) == np) {
+            std::array<double,3> Jk{0.0, 0.0, 0.0};
+            std::vector<double> ck(nc, 0.0), zk;
+            std::vector<std::array<double,2>> xik;
+            std::vector<std::array<double,3>> phik;
+
+            double norm2 = 0.0;
+            for (int k = 0; k < m; ++k) {
+                for (int i = 0; i < n; ++i)
+                    ck[i + 1] = evec[static_cast<std::size_t>(i)*n + k];
+                fields(ck, zk, xik, phik);
+                Jk[k]  = spin_from_rotational_field(surface, geom, phik);
+                norm2 += Jk[k] * Jk[k];
+            }
+
+            // A unit-norm rotation of a sphere carries J_k = chi / sqrt(128 pi/3)
+            // of a hole of dimensionless spin chi; below round-off there is no
+            // spin to align with, and the least-sheared vector stands.
+            double const chi_scale = std::sqrt(128.0 * M_PI / 3.0);
+            if (std::isfinite(norm2) && chi_scale * std::sqrt(norm2) > 1e-12) {
+                double const inv = 1.0 / std::sqrt(norm2);
+                std::fill(a.begin(), a.end(), 0.0);
+                double lam = 0.0;
+                for (int k = 0; k < m; ++k) {
+                    double const w = Jk[k] * inv;
+                    for (int i = 0; i < n; ++i)
+                        a[i + 1] += w * evec[static_cast<std::size_t>(i)*n + k];
+                    lam += w * w * eval[k];   // Rayleigh quotient of the mixture
+                }
+                out.shear_functional = lam;
+                out.degenerate_modes = m;
+            }
+        }
+    }
 
     //-----------------------------------------------------------------------
     // Normalise so that the orbits have affine period 2 pi.
@@ -461,33 +602,7 @@ inline akv_result_t approximate_killing_vector(
     //-----------------------------------------------------------------------
     // Fields.
     //-----------------------------------------------------------------------
-    out.z.assign(np, 0.0);
-    for (int p = 0; p < np; ++p) {
-        std::size_t const row = static_cast<std::size_t>(p) * nc;
-        double s = 0.0;
-        for (int c = 0; c < nc; ++c) s += Ym[row + c] * a[c];
-        out.z[p] = s;
-    }
-
-    std::vector<double> dzt, dzp;
-    detail::angular_derivatives(surface, out.z, dzt, dzp);
-
-    // xi^A = eps^{AB} D_B z, with eps^{tp} = 1/sqrt(q).
-    out.xi.assign(np, {0.0, 0.0});
-    for (int p = 0; p < np; ++p) {
-        double const inv_sq = (sq[p] > 0.0) ? 1.0 / sq[p] : 0.0;
-        out.xi[p][0] =  dzp[p] * inv_sq;   // xi^theta
-        out.xi[p][1] = -dzt[p] * inv_sq;   // xi^phi
-    }
-
-    // phi^i = e^i_A xi^A.
-    std::vector<std::array<std::array<double,3>,2>> tang;
-    surface_tangents(surface, tang);
-    out.phi.assign(np, {0.0, 0.0, 0.0});
-    for (int p = 0; p < np; ++p)
-        for (int i = 0; i < 3; ++i)
-            out.phi[p][i] = tang[p][0][i] * out.xi[p][0]
-                          + tang[p][1][i] * out.xi[p][1];
+    fields(a, out.z, out.xi, out.phi);
 
     // Invariant coordinate.
     {

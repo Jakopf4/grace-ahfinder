@@ -133,8 +133,9 @@ struct horizon_spin_akv_t {
     /// sqrt(shear per unit rotation) x areal radius; 0 for a genuine Killing
     /// vector. Check this before trusting J on a distorted horizon.
     double killing_defect     = 0.0;
-    /// Separation from the next eigenvalue; small means the rotation axis is
-    /// not determined (a round surface has no preferred axis).
+    /// Separation from the next eigenvalue; small means the shape does not
+    /// determine the rotation axis (a round surface prefers none), and the
+    /// axis was taken from the angular momentum instead.
     double eigenvalue_gap     = 0.0;
 };
 

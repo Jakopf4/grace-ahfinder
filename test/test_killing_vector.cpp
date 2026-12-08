@@ -57,6 +57,45 @@ strahlkoerper_t exact_horizon(kerr_schild_geometry_t const& ks, int l_max = 12) 
     return s;
 }
 
+/// A surface r = r0 (1 + eps P_2(cos theta)): a spheroid about z.
+strahlkoerper_t spheroid(double r0, double eps, int l_max = 12) {
+    strahlkoerper_t s(l_max, {0.0, 0.0, 0.0}, r0);
+    std::vector<double> h(s.n_points());
+    for (int it = 0; it < s.basis().n_theta(); ++it) {
+        double const c = s.basis().cos_theta(it);
+        for (int ip = 0; ip < s.basis().n_phi(); ++ip)
+            h[s.basis().point_index(it, ip)] = r0 * (1.0 + eps * 0.5 * (3.0 * c * c - 1.0));
+    }
+    s.coefficients() = s.project(h);
+    return s;
+}
+
+/// Flat space carrying the Bowen-York extrinsic curvature of a spin S,
+///
+///     K_ij = (3/r^3) [ (S x n)_i n_j + (S x n)_j n_i ],     n = x/r.
+///
+/// It is transverse and traceless, and the flat rotation about a unit axis e
+/// is a Killing vector, so (1/8 pi) integral K_ij phi^i s^j dA = e.S over any
+/// surface around the origin: the angular momentum about every axis is known
+/// in closed form, whatever the shape of the surface.
+std::vector<adm_point_t> bowen_york_geometry(strahlkoerper_t const& s,
+                                             std::array<double,3> const& S) {
+    auto geom = flat_geometry(s.n_points());
+    auto const pts = s.collocation_points();
+    for (int p = 0; p < s.n_points(); ++p) {
+        auto const& x = pts[p];
+        double const r = std::sqrt(x[0]*x[0] + x[1]*x[1] + x[2]*x[2]);
+        std::array<double,3> const n{ x[0]/r, x[1]/r, x[2]/r };
+        std::array<double,3> const Sxn{ S[1]*n[2] - S[2]*n[1],
+                                        S[2]*n[0] - S[0]*n[2],
+                                        S[0]*n[1] - S[1]*n[0] };
+        for (int i = 0; i < 3; ++i)
+            for (int j = i; j < 3; ++j)
+                geom[p].K[adm_sym(i, j)] = 3.0 / (r*r*r) * (Sxn[i]*n[j] + Sxn[j]*n[i]);
+    }
+    return geom;
+}
+
 }  // namespace
 
 //---------------------------------------------------------------------------
@@ -348,4 +387,146 @@ TEST_CASE("AKV eigensolve cost is recorded against l_max", "[killing_vector]") {
     // Generous: this is a timing on a shared machine, and the point is to
     // catch a change of complexity class, not jitter.
     REQUIRE(t12 < 40.0 * t8);
+}
+
+TEST_CASE("A round horizon takes its axis from the angular momentum",
+          "[killing_vector]") {
+    // A round sphere has three exact Killing vectors and its shape prefers
+    // none of them, but the hole inside still spins about one axis. The shear
+    // functional cannot find it -- the eigenvalues tie exactly -- and the
+    // eigenvector that happens to come first is a rotation about an arbitrary
+    // axis, with J the projection of the spin on it. The angular momentum
+    // itself has to choose.
+    std::array<double,3> const axis{ 0.48, -0.36, 0.80 };   // unit
+    double const Smag = 0.37;
+    std::array<double,3> const S{ Smag*axis[0], Smag*axis[1], Smag*axis[2] };
+
+    for (double r : {1.0, 2.5}) {
+        strahlkoerper_t s(8, {0.0, 0.0, 0.0}, r);
+        auto const geom = bowen_york_geometry(s, S);
+        auto const sg   = surface_geometry(s, geom);
+        auto const akv  = approximate_killing_vector(s, geom, sg);
+        REQUIRE(akv.found);
+        REQUIRE(akv.degenerate_modes == 3);
+
+        double const J = spin_from_rotational_field(s, geom, akv.phi);
+        INFO("r=" << r << " J = " << J << ", |S| = " << Smag);
+        REQUIRE_THAT(J, Catch::Matchers::WithinAbs(Smag, 1e-11));
+
+        // Still an exact Killing vector: mixing degenerate ones costs no shear.
+        REQUIRE(std::abs(akv.shear_functional) < 1e-12);
+
+        // And it is the rotation about the spin axis, point by point.
+        auto const pts = s.collocation_points();
+        double worst = 0.0;
+        for (int p = 0; p < s.n_points(); ++p) {
+            auto const& x = pts[p];
+            std::array<double,3> const rot{ axis[1]*x[2] - axis[2]*x[1],
+                                            axis[2]*x[0] - axis[0]*x[2],
+                                            axis[0]*x[1] - axis[1]*x[0] };
+            for (int i = 0; i < 3; ++i)
+                worst = std::max(worst, std::abs(akv.phi[p][i] - rot[i]));
+        }
+        INFO("max |phi - axis x r| = " << worst);
+        REQUIRE(worst < 1e-10 * r);
+    }
+}
+
+TEST_CASE("A nearly round horizon keeps the spin axis", "[killing_vector]") {
+    // The case that matters in an evolution: conformally flat initial data
+    // give a spinning hole an almost round horizon, and a slowly spinning Kerr
+    // hole has one too. Here a spheroid about z, flattened by 1e-3, holds a
+    // spin tilted 37 degrees away from z.
+    //
+    // The spheroid has exactly one Killing vector, the rotation about z, and
+    // the bare least-sheared eigenvector finds it -- so it reports S_z and
+    // loses the rest of the spin, for the sake of a shear difference of 1e-6
+    // of the l = 2 scale. In an evolution a difference that small is below the
+    // noise and the axis is not even z but arbitrary.
+    std::array<double,3> const axis{ 0.48, -0.36, 0.80 };
+    double const Smag = 0.37;
+    std::array<double,3> const S{ Smag*axis[0], Smag*axis[1], Smag*axis[2] };
+
+    auto const s    = spheroid(2.0, -1.0e-3);
+    auto const geom = bowen_york_geometry(s, S);
+    auto const sg   = surface_geometry(s, geom);
+
+    auto const bare = approximate_killing_vector(s, geom, sg, 0.0);
+    REQUIRE(bare.found);
+    REQUIRE(bare.degenerate_modes == 1);
+    double const J_bare = spin_from_rotational_field(s, geom, bare.phi);
+
+    auto const akv = approximate_killing_vector(s, geom, sg);
+    REQUIRE(akv.found);
+    REQUIRE(akv.degenerate_modes == 3);
+    double const J = spin_from_rotational_field(s, geom, akv.phi);
+
+    double const R2 = s.area(geom) / (4.0 * M_PI);
+    INFO("gap / (12/R^4) = " << akv.eigenvalue_gap * R2 * R2 / 12.0
+         << ", bare J = " << J_bare << " (S_z = " << S[2] << "), J = " << J
+         << " (|S| = " << Smag << "), defect = " << akv.killing_defect);
+
+    REQUIRE_THAT(J_bare, Catch::Matchers::WithinAbs(S[2], 1e-6));
+
+    // The rotation about the spin axis is no longer exactly Killing, so J
+    // differs from |S| at the order of the flattening.
+    REQUIRE_THAT(J, Catch::Matchers::WithinRel(Smag, 2e-3));
+    REQUIRE(akv.killing_defect < 5e-3);
+}
+
+TEST_CASE("A clearly split spectrum keeps the least-sheared vector",
+          "[killing_vector]") {
+    // The other side of the tolerance. A spheroid with a polar radius 0.4 of
+    // its equatorial one has one Killing vector and nothing close to a second,
+    // and that settles the axis whatever the spin does: the result is the
+    // angular momentum about the symmetry axis, S_z, not |S|.
+    std::array<double,3> const axis{ 0.48, -0.36, 0.80 };
+    double const Smag = 0.37;
+    std::array<double,3> const S{ Smag*axis[0], Smag*axis[1], Smag*axis[2] };
+
+    auto const s    = spheroid(2.0, -0.5, 16);
+    auto const geom = bowen_york_geometry(s, S);
+    auto const sg   = surface_geometry(s, geom);
+    auto const akv  = approximate_killing_vector(s, geom, sg);
+    REQUIRE(akv.found);
+
+    double const R2 = s.area(geom) / (4.0 * M_PI);
+    double const J  = spin_from_rotational_field(s, geom, akv.phi);
+    INFO("gap / (12/R^4) = " << akv.eigenvalue_gap * R2 * R2 / 12.0
+         << ", J = " << J << ", S_z = " << S[2]);
+
+    REQUIRE(akv.eigenvalue_gap * R2 * R2 / 12.0 > akv_degeneracy_tolerance);
+    REQUIRE(akv.degenerate_modes == 1);
+    // 4e-5 from S_z at l_max = 16: a surface this flattened is not resolved
+    // any better. The alternative, |S|, is 0.07 away.
+    REQUIRE_THAT(J, Catch::Matchers::WithinAbs(S[2], 1e-4));
+}
+
+TEST_CASE("On Kerr the angular-momentum axis is the least-sheared vector",
+          "[killing_vector]") {
+    // Axisymmetry puts all of J on the Killing vector and none on the two
+    // rotations next to it, so whether the spectrum is treated as degenerate
+    // must not move the answer -- on either side of the tolerance, which Kerr
+    // crosses at chi = 0.82.
+    for (double a : {0.2, 0.6, 0.9}) {
+        kerr_schild_geometry_t ks(1.0, a);
+        auto const s    = exact_horizon(ks);
+        auto const geom = ks.at(s.collocation_points());
+        auto const sg   = surface_geometry(s, geom);
+
+        auto const bare  = approximate_killing_vector(s, geom, sg, 0.0);
+        auto const mixed = approximate_killing_vector(s, geom, sg, 1.0);
+        auto const akv   = approximate_killing_vector(s, geom, sg);
+        REQUIRE(bare.found);
+        REQUIRE(mixed.found);
+        REQUIRE(akv.found);
+        REQUIRE(bare.degenerate_modes == 1);
+        REQUIRE(mixed.degenerate_modes == 3);
+        REQUIRE(akv.degenerate_modes == (a < 0.82 ? 3 : 1));
+
+        double const J_bare  = spin_from_rotational_field(s, geom, bare.phi);
+        double const J_mixed = spin_from_rotational_field(s, geom, mixed.phi);
+        INFO("a=" << a << " bare J = " << J_bare << ", mixed J = " << J_mixed);
+        REQUIRE_THAT(J_mixed, Catch::Matchers::WithinAbs(J_bare, 1e-9));
+    }
 }
