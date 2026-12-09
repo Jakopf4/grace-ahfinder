@@ -1,7 +1,7 @@
 /**
  * @file vacuum.hh
  * @author Carlo Musolino (carlo.musolino@aei.mpg.de)
- * @brief Vacuum initial-data kernel: flat-space Z4c initial state with atmospheric matter fields.
+ * @brief Vacuum initial-data kernel: flat space or a Kerr-Schild black hole, with a uniform matter background.
  * @date 2025-11-24
  * 
  * @copyright This file is part of the General Relativistic Astrophysics
@@ -39,11 +39,18 @@
 #include <grace/physics/grmhd_helpers.hh>
 #include <grace/amr/amr_functions.hh>
 
-#include "kerr_schild_subexpressions.hh"
+#include "kerr_schild.hh"
 
 namespace grace {
 
 
+/**
+ * @brief Uniform matter state on a vacuum spacetime.
+ *
+ * The spacetime is flat, or one Kerr black hole in Cartesian Kerr-Schild
+ * coordinates when `is_cks` is set; see kerr_schild_hole_t for what the hole
+ * can be. The matter fields are the same constant background either way.
+ */
 template < typename eos_t >
 struct vacuum_id_t {
     using state_t = grace::var_array_t ; 
@@ -52,11 +59,13 @@ struct vacuum_id_t {
           eos_t eos 
         , grace::coord_array_t<GRACE_NSPACEDIM> pcoords 
         , double rho, double press, double vx, double vy, double vz 
-        , bool is_cks )
+        , bool is_cks 
+        , kerr_schild_hole_t bh = {} )
         : _eos(eos)
         , _pcoords(pcoords)
         , _rho(rho), _press(press), _vx(vx), _vy(vy), _vz(vz)
         , _is_cks(is_cks)
+        , _bh(bh)
     {} 
 
     grmhd_id_t GRACE_ALWAYS_INLINE GRACE_HOST_DEVICE 
@@ -85,14 +94,13 @@ struct vacuum_id_t {
                 this->_pcoords(i,j,k,1,q),
                 this->_pcoords(i,j,k,2,q)
             } ;
-            double guu[6] ;  // inverse 3-metric; unused here
-            kerr_schild_adm_metric(
-                xyz, 0.0, 0.0,
-                &id.gxx, &id.gxy, &id.gxz, &id.gyy, &id.gyz, &id.gzz,
-                &guu[0], &guu[1], &guu[2], &guu[3], &guu[4], &guu[5],
-                &id.alp, &id.betax, &id.betay, &id.betaz,
-                &id.kxx, &id.kxy, &id.kxz, &id.kyy, &id.kyz, &id.kzz
-            ) ;
+            double g[6], K[6], beta[3] ;
+            kerr_schild_adm(_bh, xyz, g, id.alp, beta, K) ;
+            id.gxx = g[0] ; id.gxy = g[1] ; id.gxz = g[2] ;
+            id.gyy = g[3] ; id.gyz = g[4] ; id.gzz = g[5] ;
+            id.kxx = K[0] ; id.kxy = K[1] ; id.kxz = K[2] ;
+            id.kyy = K[3] ; id.kyz = K[4] ; id.kzz = K[5] ;
+            id.betax = beta[0] ; id.betay = beta[1] ; id.betaz = beta[2] ;
         }
         
         eos_err_t err ; 
@@ -107,7 +115,8 @@ struct vacuum_id_t {
     eos_t   _eos         ;                            //!< Equation of state object 
     grace::coord_array_t<GRACE_NSPACEDIM> _pcoords ;  //!< Physical coordinates of cell centers
     double _rho, _press, _vx, _vy, _vz;               //!< Background state
-    bool _is_cks;
+    bool _is_cks;                                     //!< Kerr-Schild hole rather than flat space
+    kerr_schild_hole_t _bh ;                          //!< The hole, when _is_cks
 } ; 
 
 

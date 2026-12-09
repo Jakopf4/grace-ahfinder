@@ -1,0 +1,122 @@
+# A spinning black hole in Kerr-Schild coordinates on a fixed spacetime.
+#
+# Build with GRACE_METRIC_EVOL=COWLING. The hole has M = 1 and chi = 0.75 along
+# (0.36, 0.48, 0.8), and sits at (0.11, -0.07, 0.05): tilted and off-centre on
+# purpose, so nothing about it is aligned with the grid. The apparent-horizon
+# finder runs on it every four steps: three finds. The metric does not change,
+# so every output line is the same horizon, and it is the Kerr one:
+#
+#   area       = 8 pi M r_+ = 41.7565          m_irr = 0.911438
+#   J          = (0.27, 0.36, 0.6)             m_christodoulou = 1
+#
+# At this resolution (dx = M/8 at the horizon) the finder returns the area to
+# 2e-8, the spin vector to 2e-7 and the mass to 1e-8. Small enough for a
+# laptop.
+name: "kerr_schild_cowling"
+amr: {
+  npoints_block_x: 16,
+  npoints_block_y: 16,
+  npoints_block_z: 16,
+  xmin: -16.0, xmax: 16.0,
+  ymin: -16.0, ymax: 16.0,
+  zmin: -16.0, zmax: 16.0,
+
+  n_ghostzones: 4,
+  initial_refinement_level: 1,          # h = 1
+  max_refinement_level: 5,
+
+  n_fmr_boxes: 3,
+  fmr_boxes: [
+    { target_level_delta: 1, x_min: -8, x_max: 8, y_min: -8, y_max: 8, z_min: -8, z_max: 8 },   # h = 0.5
+    { target_level_delta: 2, x_min: -4, x_max: 4, y_min: -4, y_max: 4, z_min: -4, z_max: 4 },   # h = 0.25
+    { target_level_delta: 3, x_min: -4, x_max: 4, y_min: -4, y_max: 4, z_min: -4, z_max: 4 }    # h = 0.125
+  ],
+
+  regrid_every: -1,
+  regrid_at_postinitial: false
+}
+
+IO: {
+  volume_output_every: -1,
+  plane_surface_output_every: -1,
+  sphere_surface_output_every: -1,
+
+  info_output_every: 4,
+  info_output_min_reductions: ["alp"],
+  info_output_max_reductions: ["rho"],
+
+  scalar_output_every: 4,
+  scalar_output_minmax: ["alp","rho"],
+  scalar_output_integral: [],
+
+  output_use_hdf5: true,
+  hdf5_compression_level: 0,
+  hdf5_chunk_size: 8192,
+
+  diagnostic_output_every: -1
+}
+system: {
+  console_log_level: "info",
+  file_log_level: "info",
+  flush_logs_based_on_severity: true,
+  n_device_streams: 4
+}
+evolution: {
+  time_stepper: "rk3",
+  cfl_factor: 0.4,
+  final_time: 0.5,
+  termination_condition: "time"
+}
+
+grmhd: {
+  id_type: "kerr_schild",
+  kerr_schild: {
+    mass: 1.0,
+    spin_x: 0.27, spin_y: 0.36, spin_z: 0.6,
+    center_x: 0.11, center_y: -0.07, center_z: 0.05,
+    radius_floor: 0.5
+  }
+}
+
+checkpoints: {
+  checkpoint_dir: "./checkpoints",
+  interval_kind: "walltime",
+  walltime_interval: 100000.0,
+  max_n_checkpoints: 1,
+  checkpoint_at_startup: false,
+  checkpoint_at_termination: false
+}
+
+apparent_horizon: {
+  n_horizons: 2,
+  find_every: 4,
+  verbose: false,
+  output_shape: false,
+
+  horizons: [
+    {
+      name: "AH8",
+      l_max: 8,
+      initial_radius: 1.9,
+      center_x: 0.0, center_y: 0.0, center_z: 0.0,
+      tolerance: 2.0e-4,
+      max_iterations: 40,
+      max_relative_step: 0.1,
+      track_center: true,
+      find_every: -1,
+      enabled: true
+    },
+    {
+      name: "AH12",
+      l_max: 12,
+      initial_radius: 1.9,
+      center_x: 0.0, center_y: 0.0, center_z: 0.0,
+      tolerance: 2.0e-4,
+      max_iterations: 40,
+      max_relative_step: 0.1,
+      track_center: true,
+      find_every: -1,
+      enabled: true
+    }
+  ]
+}

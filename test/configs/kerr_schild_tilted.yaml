@@ -1,0 +1,63 @@
+# A Kerr black hole with nothing aligned to the grid: "kerr_schild" initial
+# data with a tilted spin, off the origin.
+#
+# Same grid as kerr_schild_horizon.yaml: one fixed-refinement box at
+# dx = 0.125 that ends up covering |x| <= 2. The hole is given a mass of 0.7 so
+# that its horizon, a spheroid of equatorial radius 1.33 here, fits inside that
+# box together with the four cells the sampling stencil reaches beyond it. That
+# makes dx = M / 5.6, which is coarse, and is what sets the tolerances in
+# test_kerr_schild_horizon.cpp; the analytic counterpart in
+# test_kerr_schild_id.cpp checks the same hole to 1e-7.
+#
+# The spin is 0.6 along (0.36, 0.48, 0.8). The radius floor of 0.5 M is a
+# spheroid of polar radius 0.35, well inside both the horizon (polar radius
+# 1.26) and the reach of the stencils that sample it.
+name: "grace"
+amr: {
+  npoints_block_x: 8,
+  npoints_block_y: 8,
+  npoints_block_z: 8,
+  xmin: -8,
+  xmax: 8,
+  ymin: -8,
+  ymax: 8,
+  zmin: -8,
+  zmax: 8,
+  n_ghostzones: 4,
+  initial_refinement_level: 2,
+  max_refinement_level: 6,
+  regrid_every: -1,
+  regrid_at_postinitial: false,
+  n_fmr_boxes: 1,
+  fmr_boxes: [
+    {
+      target_level_delta: 2,
+      x_min: -2.5, x_max: 2.5,
+      y_min: -2.5, y_max: 2.5,
+      z_min: -2.5, z_max: 2.5
+    }
+  ]
+}
+grmhd: {
+  id_type: "kerr_schild",
+  kerr_schild: {
+    mass: 0.7,
+    spin_x: 0.216,
+    spin_y: 0.288,
+    spin_z: 0.48,
+    center_x: 0.11,
+    center_y: -0.07,
+    center_z: 0.05,
+    radius_floor: 0.5
+  }
+}
+IO: {
+  info_output_every: 0
+}
+system: {
+  console_log_level: "warn",
+  n_device_streams: 3
+}
+checkpoints: {
+  checkpoint_at_termination: false
+}

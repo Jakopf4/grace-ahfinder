@@ -12,7 +12,7 @@ grmhd:
 
   id_type: 
     type: keyword 
-    allowed: ["minkowski_vacuum", "shocktube", "magnetic_rotor", "bondi_flow", "orszag_tang_vortex", "fmtorus", "tov", "blastwave", "gas_cloud","puncture","lorene_bns", "two_punctures", "fuka","current_sheet","khi"]
+    allowed: ["minkowski_vacuum", "kerr_schild", "shocktube", "magnetic_rotor", "bondi_flow", "orszag_tang_vortex", "fmtorus", "tov", "blastwave", "gas_cloud","puncture","lorene_bns", "two_punctures", "fuka","current_sheet","khi"]
     default: "minkowski_vacuum"
     description: > 
       Initial data type 
@@ -427,6 +427,81 @@ grmhd:
       default: 0.0
       description: > 
         v^z
+
+  kerr_schild:
+    type: schema
+    description: >
+      A single Kerr black hole in Cartesian Kerr-Schild coordinates, the exact
+      vacuum solution: any mass, any spin vector, anywhere on the grid.  The
+      slices are horizon penetrating, so the data are regular across the
+      horizon, which is the spheroid of Boyer-Lindquist radius
+      r_+ = M + sqrt(M^2 - a^2).
+
+      The matter fields are the uniform background of grmhd.vacuum.
+
+      Unlike coordinate_system.is_kerr_schild this sets no property of the
+      coordinates: it is initial data like any other, and may be evolved.
+    mass:
+      type: double
+      range: "(0,*)"
+      default: 1.0
+      description: >
+        Mass M of the black hole.
+    spin_x:
+      type: double
+      range: "(-1,1)"
+      default: 0.0
+      description: >
+        x component of the dimensionless spin vector J / M^2.  The three
+        components together must have a length below one.
+    spin_y:
+      type: double
+      range: "(-1,1)"
+      default: 0.0
+      description: >
+        y component of the dimensionless spin vector J / M^2.
+    spin_z:
+      type: double
+      range: "(-1,1)"
+      default: 0.0
+      description: >
+        z component of the dimensionless spin vector J / M^2.
+    center_x:
+      type: double
+      range: "(*,*)"
+      default: 0.0
+      description: >
+        x coordinate of the black hole.
+    center_y:
+      type: double
+      range: "(*,*)"
+      default: 0.0
+      description: >
+        y coordinate of the black hole.
+    center_z:
+      type: double
+      range: "(*,*)"
+      default: 0.0
+      description: >
+        z coordinate of the black hole.
+    radius_floor:
+      type: double
+      range: "(0,*)"
+      default: 0.5
+      description: >
+        Floor on the Boyer-Lindquist radius, in units of M.
+
+        The Kerr solution is singular on a ring inside the horizon, and the
+        disc that ring bounds is a branch cut.  Inside the spheroid of
+        Boyer-Lindquist radius radius_floor the solution is therefore
+        evaluated at that radius instead, which keeps every field finite and
+        smooth there.  Outside it the data are exact.
+
+        It must lie inside the horizon, whose radius falls from 2 M without
+        spin to M at maximal spin, and far enough inside that the stencils of
+        whatever reads the data at the horizon stay in the exact region.  A
+        value much smaller than the grid spacing leaves the singular ring
+        effectively unregularised.
 
   shocktube:
     type: schema

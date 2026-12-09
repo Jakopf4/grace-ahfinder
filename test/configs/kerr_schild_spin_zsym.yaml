@@ -1,0 +1,57 @@
+# A rapidly spinning Kerr black hole on an equatorially symmetric grid:
+# "kerr_schild" initial data with the spin along z and a reflecting boundary
+# at z = 0, as a production run of an aligned-spin hole would be set up.
+#
+# Same grid as kerr_schild_horizon_zsym.yaml. The hole has chi = 0.9 and a mass
+# of 0.85, so that its horizon (equatorial radius 1.44, polar radius 1.22)
+# fits inside the dx = 0.125 box with the sampling stencil; dx = M / 6.8.
+name: "grace"
+amr: {
+  npoints_block_x: 8,
+  npoints_block_y: 8,
+  npoints_block_z: 8,
+  xmin: -8,
+  xmax: 8,
+  ymin: -8,
+  ymax: 8,
+  zmin: 0,
+  zmax: 8,
+  reflection_symmetries: {
+    x: false,
+    y: false,
+    z: true
+  },
+
+  n_ghostzones: 4,
+  initial_refinement_level: 1,
+  max_refinement_level: 6,
+  regrid_every: -1,
+  regrid_at_postinitial: false,
+  n_fmr_boxes: 1,
+  fmr_boxes: [
+    {
+      target_level_delta: 2,
+      x_min: -2.5, x_max: 2.5,
+      y_min: -2.5, y_max: 2.5,
+      z_min: 0.0, z_max: 2.5
+    }
+  ]
+}
+grmhd: {
+  id_type: "kerr_schild",
+  kerr_schild: {
+    mass: 0.85,
+    spin_z: 0.9,
+    radius_floor: 0.5
+  }
+}
+IO: {
+  info_output_every: 0
+}
+system: {
+  console_log_level: "warn",
+  n_device_streams: 3
+}
+checkpoints: {
+  checkpoint_at_termination: false
+}

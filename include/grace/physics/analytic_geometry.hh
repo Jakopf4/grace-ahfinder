@@ -43,7 +43,7 @@
 #include <grace_config.h>
 
 #include <grace/physics/adm_from_evolution.hh>
-#include <grace/physics/id/kerr_schild_subexpressions.hh>
+#include <grace/physics/id/kerr_schild.hh>
 
 #include <array>
 #include <cmath>
@@ -64,12 +64,23 @@ namespace grace {
  *     K_ij(x; M, a)       = K_ij(x/M; 1, a/M) / M
  *     d_k gamma_ij(x;M,a) = d_k gamma_ij(x/M; 1, a/M) / M
  *
+ * The hole may also be tilted and displaced, by handing over a
+ * kerr_schild_hole_t; that is the same description, and the same evaluation,
+ * as the "kerr_schild" initial data.
+ *
  * @param spin Dimensionless spin a/M, in [0, 1).
  */
 struct kerr_schild_geometry_t {
 
+    /// A hole at the origin spinning about +z.
     explicit kerr_schild_geometry_t(double mass = 1.0, double spin = 0.0)
         : _mass(mass), _spin(spin)
+        , _bh(make_kerr_schild_hole(mass, {0.0, 0.0, spin}, {0.0, 0.0, 0.0}, _r_eps))
+    {}
+
+    /// Any hole: mass, spin vector and position.
+    explicit kerr_schild_geometry_t(kerr_schild_hole_t const& bh)
+        : _mass(bh.mass), _spin(bh.chi), _bh(bh)
     {}
 
     /// Boyer-Lindquist radius of the outer horizon, r+ = M + sqrt(M^2 - a^2).
@@ -100,21 +111,49 @@ struct kerr_schild_geometry_t {
      *     (x^2 + y^2) / (r+^2 + a^2)  +  z^2 / r+^2  =  1.
      * Substituting x = R sin(theta) cos(phi) etc. and solving for R gives the
      * expression below. It reduces to R = r+ when a = 0.
+     *
+     * For a tilted hole the same ellipsoid is turned with the spin, so what
+     * enters is the angle between the direction and the spin axis. The
+     * direction is always taken from the hole's own position.
      */
-    double horizon_coordinate_radius(double theta, double /*phi*/) const {
+    double horizon_coordinate_radius(double theta, double phi) const {
         double const a  = _spin * _mass;
         double const rp = horizon_radius();
-        double const s  = std::sin(theta);
-        double const c  = std::cos(theta);
+        double s = std::sin(theta);
+        double c = std::cos(theta);
+        if (!_bh.aligned) {
+            // Cosine of the angle to the spin axis, the third row of `axes`.
+            c = _bh.axes[2][0] * s * std::cos(phi)
+              + _bh.axes[2][1] * s * std::sin(phi)
+              + _bh.axes[2][2] * c;
+            s = std::sqrt(std::max(0.0, 1.0 - c * c));
+        }
         return 1.0 / std::sqrt(s * s / (rp * rp + a * a) + c * c / (rp * rp));
     }
 
-    /// Cartesian point on the horizon in the direction (theta, phi).
+    /// Cartesian point on the horizon in the direction (theta, phi) from the
+    /// hole.
     std::array<double,3> horizon_point(double theta, double phi) const {
         double const R = horizon_coordinate_radius(theta, phi);
         double const s = std::sin(theta);
-        return { R * s * std::cos(phi), R * s * std::sin(phi), R * std::cos(theta) };
+        return { _bh.centre[0] + R * s * std::cos(phi),
+                 _bh.centre[1] + R * s * std::sin(phi),
+                 _bh.centre[2] + R * std::cos(theta) };
     }
+
+    /// Angular momentum vector, J = chi M^2 along the spin axis.
+    std::array<double,3> angular_momentum() const {
+        double const J = _spin * _mass * _mass;
+        return { J * _bh.axes[2][0], J * _bh.axes[2][1], J * _bh.axes[2][2] };
+    }
+
+    /// Position of the hole.
+    std::array<double,3> centre() const {
+        return { _bh.centre[0], _bh.centre[1], _bh.centre[2] };
+    }
+
+    /// The hole itself.
+    kerr_schild_hole_t const& hole() const { return _bh; }
 
     /**
      * @brief ADM geometry at one point.
@@ -146,6 +185,7 @@ private:
 
     double _mass;
     double _spin;
+    kerr_schild_hole_t _bh;
 
     /// Step for the centred metric differences, in units of M.  Second
     /// differences amplify round-off as 1/h^2, so this is looser than a
@@ -163,27 +203,17 @@ inline void kerr_schild_geometry_t::metric_at(
     std::array<double,3> const& xyz,
     double (&g)[ADM_NSYM], double (&K)[ADM_NSYM]) const
 {
-    // Evaluate the unit-mass solution at the rescaled point.
-    double const inv_m = 1.0 / _mass;
-    double const x[3]  = { xyz[0] * inv_m, xyz[1] * inv_m, xyz[2] * inv_m };
+    // Translation, rotation and mass scaling all happen in kerr_schild_adm(),
+    // which is also what the initial data evaluates.
+    double const x[3] = { xyz[0], xyz[1], xyz[2] };
+    double gs[6], Ks[6], alp, beta[3];
+    kerr_schild_adm(_bh, x, gs, alp, beta, Ks);
 
-    double gxx, gxy, gxz, gyy, gyz, gzz;
-    double gXX, gXY, gXZ, gYY, gYZ, gZZ;
-    double alp, betaX, betaY, betaZ;
-    double Kxx, Kxy, Kxz, Kyy, Kyz, Kzz;
+    g[ADM_XX] = gs[0]; g[ADM_XY] = gs[1]; g[ADM_XZ] = gs[2];
+    g[ADM_YY] = gs[3]; g[ADM_YZ] = gs[4]; g[ADM_ZZ] = gs[5];
 
-    kerr_schild_adm_metric(x, _spin, _r_eps,
-                           &gxx, &gxy, &gxz, &gyy, &gyz, &gzz,
-                           &gXX, &gXY, &gXZ, &gYY, &gYZ, &gZZ,
-                           &alp, &betaX, &betaY, &betaZ,
-                           &Kxx, &Kxy, &Kxz, &Kyy, &Kyz, &Kzz);
-
-    g[ADM_XX] = gxx; g[ADM_XY] = gxy; g[ADM_XZ] = gxz;
-    g[ADM_YY] = gyy; g[ADM_YZ] = gyz; g[ADM_ZZ] = gzz;
-
-    // K_ij carries one inverse power of length.
-    K[ADM_XX] = Kxx * inv_m; K[ADM_XY] = Kxy * inv_m; K[ADM_XZ] = Kxz * inv_m;
-    K[ADM_YY] = Kyy * inv_m; K[ADM_YZ] = Kyz * inv_m; K[ADM_ZZ] = Kzz * inv_m;
+    K[ADM_XX] = Ks[0]; K[ADM_XY] = Ks[1]; K[ADM_XZ] = Ks[2];
+    K[ADM_YY] = Ks[3]; K[ADM_YZ] = Ks[4]; K[ADM_ZZ] = Ks[5];
 }
 
 inline adm_point_t kerr_schild_geometry_t::at(std::array<double,3> const& xyz) const

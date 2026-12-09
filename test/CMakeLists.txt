@@ -100,6 +100,7 @@ add_grace_test(point_cloud_sampler_test test_point_cloud_sampler.cpp)
 add_grace_test(kerr_schild_sampling_test test_kerr_schild_sampling.cpp)
 add_grace_test(horizon_on_grid_test test_horizon_on_grid.cpp)
 add_grace_test(horizon_manager_test test_horizon_manager.cpp)
+add_grace_test(kerr_schild_horizon_test test_kerr_schild_horizon.cpp)
 
 if(GRACE_METRIC_EVOL STREQUAL "Z4")
     add_grace_test(adm_integrals_test test_adm_integrals.cpp)
@@ -146,6 +147,8 @@ add_kokkos_test(surface_geometry_test test_surface_geometry.cpp)
 add_kokkos_test(killing_vector_test test_killing_vector.cpp)
 add_kokkos_test(horizon_multipoles_test test_horizon_multipoles.cpp)
 add_kokkos_test(common_horizon_test test_common_horizon.cpp)
+add_kokkos_test(kerr_schild_id_test test_kerr_schild_id.cpp)
+add_test(NAME kerr_schild_id_test COMMAND mpirun -n 1 ./kerr_schild_id_test)
 add_test(NAME common_horizon_test COMMAND mpirun -n 1 ./common_horizon_test)
 add_test(NAME horizon_multipoles_test COMMAND mpirun -n 1 ./horizon_multipoles_test)
 add_test(NAME killing_vector_test COMMAND mpirun -n 1 ./killing_vector_test)
@@ -203,6 +206,7 @@ set_tests_properties(surface_geometry_test PROPERTIES LABELS "fast;physics")
 set_tests_properties(killing_vector_test PROPERTIES LABELS "fast;physics")
 set_tests_properties(horizon_multipoles_test PROPERTIES LABELS "fast;physics")
 set_tests_properties(common_horizon_test PROPERTIES LABELS "fast;physics")
+set_tests_properties(kerr_schild_id_test PROPERTIES LABELS "fast;physics")
 set_tests_properties(surface_shape_output_test PROPERTIES LABELS "fast;io")
 
 # ----- Kokkos / codegen tests (no parfile) ---------------------------------
@@ -394,6 +398,20 @@ set_tests_properties(horizon_on_grid_zsym_test PROPERTIES LABELS "fast;physics")
 add_test(NAME horizon_on_grid_zsym_mpi_test COMMAND
         mpirun -n 3 ./horizon_on_grid_test --grace-parfile ./configs/kerr_schild_horizon_zsym.yaml )
 set_tests_properties(horizon_on_grid_zsym_mpi_test PROPERTIES LABELS "mpi")
+# "kerr_schild" initial data: a tilted, displaced hole on the full grid, and a
+# fast aligned spin behind a reflecting boundary.
+add_test(NAME kerr_schild_horizon_tilted_test COMMAND
+        mpirun -n 1 ./kerr_schild_horizon_test --grace-parfile ./configs/kerr_schild_tilted.yaml )
+set_tests_properties(kerr_schild_horizon_tilted_test PROPERTIES LABELS "fast;physics")
+add_test(NAME kerr_schild_horizon_tilted_mpi_test COMMAND
+        mpirun -n 3 ./kerr_schild_horizon_test --grace-parfile ./configs/kerr_schild_tilted.yaml )
+set_tests_properties(kerr_schild_horizon_tilted_mpi_test PROPERTIES LABELS "mpi")
+add_test(NAME kerr_schild_horizon_zsym_test COMMAND
+        mpirun -n 1 ./kerr_schild_horizon_test --grace-parfile ./configs/kerr_schild_spin_zsym.yaml )
+set_tests_properties(kerr_schild_horizon_zsym_test PROPERTIES LABELS "fast;physics")
+add_test(NAME kerr_schild_horizon_zsym_mpi_test COMMAND
+        mpirun -n 3 ./kerr_schild_horizon_test --grace-parfile ./configs/kerr_schild_spin_zsym.yaml )
+set_tests_properties(kerr_schild_horizon_zsym_mpi_test PROPERTIES LABELS "mpi")
 add_test(NAME horizon_manager_test COMMAND
         mpirun -n 1 ./horizon_manager_test --grace-parfile ./configs/horizon_manager.yaml )
 set_tests_properties(horizon_manager_test PROPERTIES LABELS "fast;physics")

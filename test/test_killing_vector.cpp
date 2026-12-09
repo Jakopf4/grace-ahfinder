@@ -530,3 +530,40 @@ TEST_CASE("On Kerr the angular-momentum axis is the least-sheared vector",
         REQUIRE_THAT(J_mixed, Catch::Matchers::WithinAbs(J_bare, 1e-9));
     }
 }
+
+TEST_CASE("The Killing vector does not depend on where the spin points",
+          "[killing_vector]") {
+    // The same Kerr horizon, turned through the grid. Its Killing vector is a
+    // property of the surface, so the spin, the shear and the eigenvalue gap
+    // must not move, and the convergence must stay spectral.
+    //
+    // This is what failed while the solver differentiated the components
+    // q_AB as if they were functions on the sphere: they are that only for a
+    // surface axisymmetric about the polar axis. With the spin along z the
+    // error in J was 1e-7 at l_max = 12; tilted by 37 degrees it was 3e-4,
+    // and still 1e-4 at l_max = 20.
+    double const chi = 0.6;
+    double gap_aligned = 0.0;
+    for (double tilt_deg : {0.0, 1.0, 10.0, 37.0, 90.0, 143.0, 180.0}) {
+        double const t = tilt_deg * M_PI / 180.0;
+        kerr_schild_geometry_t const ks(make_kerr_schild_hole(
+            1.0, { chi * std::sin(t) * 0.6, chi * std::sin(t) * 0.8, chi * std::cos(t) },
+            {0.0, 0.0, 0.0}, 0.5));
+
+        auto const s    = exact_horizon(ks, 12);
+        auto const geom = ks.at(s.collocation_points());
+        auto const sg   = surface_geometry(s, geom);
+        auto const akv  = approximate_killing_vector(s, geom, sg);
+        auto const spin = horizon_spin_akv(s, geom, akv, s.irreducible_mass(geom));
+
+        INFO("tilt " << tilt_deg << " deg: J = " << spin.J << ", defect "
+             << akv.killing_defect << ", gap " << akv.eigenvalue_gap);
+        REQUIRE(akv.found);
+        REQUIRE(spin.valid);
+        REQUIRE_THAT(std::abs(spin.J), Catch::Matchers::WithinAbs(chi, 1e-8));
+        REQUIRE(akv.killing_defect < 1e-4);
+
+        if (tilt_deg == 0.0) gap_aligned = akv.eigenvalue_gap;
+        REQUIRE_THAT(akv.eigenvalue_gap, Catch::Matchers::WithinRel(gap_aligned, 1e-6));
+    }
+}

@@ -526,6 +526,38 @@ static void set_grmhd_initial_data_impl(arg_t ... kernel_args)
     
 }
 
+/**
+ * @brief Refuse a Kerr-Schild hole the grid cannot represent.
+ *
+ * Two things can go wrong without any symptom at startup. A spin of one or
+ * more has no horizon, and a radius floor outside the horizon replaces part of
+ * the exterior solution with the regularised interior. And a reflecting
+ * boundary imposes a symmetry the hole may not have: a spinning hole is
+ * symmetric under reflection through its equatorial plane only, so the hole
+ * must sit on the reflection plane with its spin along the plane's normal.
+ */
+static void check_kerr_schild_hole(grace::kerr_schild_hole_t const& bh)
+{
+    if ( !(bh.chi < 1.0) ) {
+        ERROR("Kerr-Schild initial data needs a spin |chi| < 1, got " << bh.chi << ".") ;
+    }
+    double const rp = 1.0 + std::sqrt(1.0 - bh.chi*bh.chi) ;
+    if ( !(bh.radius_floor < rp) ) {
+        ERROR("Kerr-Schild radius floor " << bh.radius_floor << " M is not inside the horizon, r_+ = "
+              << rp << " M.") ;
+    }
+    char const axis[3] = {'x','y','z'} ;
+    for ( int d=0; d<3; ++d ) {
+        if ( !get_param<bool>("amr","reflection_symmetries", std::string(1,axis[d])) ) continue ;
+        bool const spin_ok = (bh.chi == 0.0) || (std::fabs(bh.axes[2][d]) == 1.0) ;
+        if ( !spin_ok || bh.centre[d] != 0.0 ) {
+            ERROR("Kerr-Schild black hole is not symmetric under the reflection in " << axis[d]
+                  << " set in amr.reflection_symmetries: that needs the hole on the plane "
+                  << axis[d] << " = 0 and its spin, if any, along " << axis[d] << ".") ;
+        }
+    }
+}
+
 template< typename eos_t >
 void set_grmhd_initial_data() {
     auto const id_type = get_param<std::string>("grmhd","id_type") ;
@@ -538,9 +570,41 @@ void set_grmhd_initial_data() {
         auto const vy_bg = get_param<double>("grmhd","vacuum","velocity_y") ; 
         auto const vz_bg = get_param<double>("grmhd","vacuum","velocity_z") ; 
         auto const is_cks = get_param<bool>("coordinate_system", "is_kerr_schild") ; 
+        // The hole the coordinate system describes: unit mass, at the origin,
+        // spinning about z.
+        auto const bh = make_kerr_schild_hole(
+            1.0, {0.0, 0.0, get_param<double>("coordinate_system", "bh_spin")}
+        ) ;
+        if ( is_cks ) check_kerr_schild_hole(bh) ;
         set_grmhd_initial_data_impl<eos_t, vacuum_id_t<eos_t>>(
-            rho_bg,press_bg,vx_bg,vy_bg,vz_bg, is_cks
+            rho_bg,press_bg,vx_bg,vy_bg,vz_bg, is_cks, bh
         ) ; 
+    } else if ( id_type == "kerr_schild" ) {
+        auto const bh = make_kerr_schild_hole(
+              get_param<double>("grmhd","kerr_schild","mass")
+            , { get_param<double>("grmhd","kerr_schild","spin_x")
+              , get_param<double>("grmhd","kerr_schild","spin_y")
+              , get_param<double>("grmhd","kerr_schild","spin_z") }
+            , { get_param<double>("grmhd","kerr_schild","center_x")
+              , get_param<double>("grmhd","kerr_schild","center_y")
+              , get_param<double>("grmhd","kerr_schild","center_z") }
+            , get_param<double>("grmhd","kerr_schild","radius_floor")
+        ) ;
+        check_kerr_schild_hole(bh) ;
+        GRACE_INFO("Kerr-Schild black hole: M = {:g}, chi = {:g} along ({:g}, {:g}, {:g}), at ({:g}, {:g}, {:g}); "
+                   "r_+ = {:g} M, radius floor {:g} M."
+                  , bh.mass, bh.chi, bh.axes[2][0], bh.axes[2][1], bh.axes[2][2]
+                  , bh.centre[0], bh.centre[1], bh.centre[2]
+                  , 1.0 + std::sqrt(1.0 - bh.chi*bh.chi), bh.radius_floor ) ;
+        // Same uniform matter background as the flat vacuum data.
+        set_grmhd_initial_data_impl<eos_t, vacuum_id_t<eos_t>>(
+              get_param<double>("grmhd","vacuum","rho_floor")
+            , get_param<double>("grmhd","vacuum","press_floor")
+            , get_param<double>("grmhd","vacuum","velocity_x")
+            , get_param<double>("grmhd","vacuum","velocity_y")
+            , get_param<double>("grmhd","vacuum","velocity_z")
+            , true, bh
+        ) ;
     } else if( id_type == "shocktube" ) {
         auto pars = get_param<YAML::Node>("grmhd","shocktube") ; 
         auto const rho_L = pars["rho_L"].as<double>() ; 

@@ -14,7 +14,9 @@ coordinate_system:
     default: 0.0
     range: "[0,*)"
     description: >
-      If CKS coordinates, adimensional black hole spin 
+      If CKS coordinates, adimensional black hole spin.  The hole spins about
+      z.  This is also the spin of the Kerr-Schild metric that
+      grmhd.id_type "minkowski_vacuum" sets up in CKS coordinates.
 
   mass_scale:
     type: double

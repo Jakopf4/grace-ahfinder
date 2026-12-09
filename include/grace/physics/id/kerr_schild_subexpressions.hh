@@ -105,9 +105,15 @@ kerr_schild_adm_metric(
 	double x47 = sqrt(x46);
 	double x48 = 1/(x46);
 	double x49 = x29*x48;
-	double x50 = 1/(x8);
+	// Hand edit of the generated code, here and at x52. x8 vanishes on the ring
+	// and x9 on the disc it bounds, where r = 0. Both reciprocals belong to the
+	// derivative of r and only ever enter multiplied by x53, which is zero below
+	// the radius floor, so with a floor the limit there is finite. Evaluated as
+	// written it is inf * 0, which made K_ij NaN at a point lying exactly on
+	// the disc, for instance a cell centre in the equatorial plane.
+	double x50 = (x8 > 0) ? 1/(x8) : 0;
 	double x51 = x50*x7 + 1;
-	double x52 = 1/(x9);
+	double x52 = (x9 > 0) ? 1/(x9) : 0;
 	double x53 = (((reps - 1.0/2.0*x1*x9 > 0) ? (
    0
 )
