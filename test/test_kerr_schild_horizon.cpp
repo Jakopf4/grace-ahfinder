@@ -29,12 +29,19 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <grace_config.h>
 #include <grace/config/config_parser.hh>
+#include <grace/data_structures/variable_indices.hh>
 #include <grace/geometry/grid_geometry_provider.hh>
 #include <grace/geometry/horizon_finder.hh>
 #include <grace/geometry/strahlkoerper.hh>
 #include <grace/physics/analytic_geometry.hh>
 #include <grace/physics/id/kerr_schild.hh>
+#include <grace/utils/point_cloud_sampler.hh>
+#if GRACE_METRIC_EVOL == GRACE_METRIC_EVOL_Z4
+#include <grace/physics/grmhd_helpers.hh>   // grmhd_id_t, which z4c_helpers.hh uses
+#include <grace/physics/z4c_helpers.hh>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -110,6 +117,110 @@ TEST_CASE("Kerr-Schild initial data on the grid are the analytic solution",
     REQUIRE(worst_K  < 5e-4);
     REQUIRE(worst_dg < 3e-3);
 }
+
+#if GRACE_METRIC_EVOL == GRACE_METRIC_EVOL_Z4
+TEST_CASE("Shifted derivative stencils are exact for polynomials",
+          "[kerr_schild_horizon]") {
+    // The stencils Gammatilde^i is differentiated with in the ghost zones:
+    // N + 1 nodes, the derivative taken at any one of them. Each must
+    // differentiate every polynomial of degree N exactly, and the centred one
+    // must be the familiar stencil.
+    auto const check = [](auto const& weights, int N) {
+        for (int at = 0; at <= N; ++at) {
+            std::vector<double> w(N + 1);
+            weights(at, w.data());
+            for (int k = 0; k <= N; ++k) {
+                double d = 0.0;
+                for (int m = 0; m <= N; ++m) d += w[m] * std::pow(double(m), k);
+                double const exact = (k == 0) ? 0.0 : k * std::pow(double(at), k - 1);
+                INFO("N = " << N << ", at node " << at << ", x^" << k);
+                REQUIRE_THAT(d, Catch::Matchers::WithinAbs(exact, 1e-9 * (1.0 + std::abs(exact))));
+            }
+        }
+    };
+    check([](int at, double* w) { fd_first_derivative_weights<2>(at, w); }, 2);
+    check([](int at, double* w) { fd_first_derivative_weights<4>(at, w); }, 4);
+    check([](int at, double* w) { fd_first_derivative_weights<6>(at, w); }, 6);
+
+    double w[7];
+    fd_first_derivative_weights<6>(3, w);
+    double const centred[7] = { -1.0/60, 3.0/20, -3.0/4, 0.0, 3.0/4, -3.0/20, 1.0/60 };
+    for (int m = 0; m < 7; ++m)
+        REQUIRE_THAT(w[m], Catch::Matchers::WithinAbs(centred[m], 1e-14));
+}
+
+TEST_CASE("Evolved Kerr-Schild data start with the conformal connection functions "
+          "of their metric", "[kerr_schild_horizon]") {
+    // Z4c evolves Gammatilde^i next to the conformal metric, and the difference
+    // between it and - d_j gammatilde^{ij} is a constraint. A Kerr-Schild slice
+    // is not conformally flat: Gammatilde^i is of order 0.1 / M at the horizon,
+    // and starting it from zero, as conformally flat data may, is a constraint
+    // violation that large. Evolved from there the horizon lost 17% of its
+    // area in 0.2 M.
+    kerr_schild_geometry_t const ks(hole_from_parameters());
+    double const M = ks.mass();
+
+    // Points of the exact horizon that are on the grid: with a reflecting
+    // boundary half of them are not.
+    char const* lo[3] = { "xmin", "ymin", "zmin" };
+    std::vector<vec3> pts;
+    for (auto const& x : exact_horizon(ks, 8).collocation_points()) {
+        bool inside = true;
+        for (int d = 0; d < 3; ++d)
+            inside = inside && x[d] > get_param<double>("amr", lo[d]);
+        if (inside) pts.push_back(x);
+    }
+    REQUIRE(pts.size() > 50);
+
+    point_cloud_sampler_t sampler(get_param<int>("amr", "n_ghostzones"), 6);
+    auto const grid = sampler.sample(pts, { GAMMATX_, GAMMATX_ + 1, GAMMATX_ + 2 },
+                                     /*want_grad=*/true, /*want_hessian=*/true);
+    REQUIRE(grid.all_found);
+
+    // Closed form, from the metric and its first derivatives:
+    // Gammatilde^i = chi^-1 ( gamma^ia gamma^jb - gamma^ij gamma^ab / 3 ) d_j gamma_ab,
+    // chi = det(gamma)^(-1/3).
+    double worst = 0.0, largest = 0.0;
+    for (std::size_t p = 0; p < pts.size(); ++p) {
+        auto const e = ks.at(pts[p]);
+        auto const sym = [](int i, int j) {
+            static int const idx[3][3] = { {0,1,2}, {1,3,4}, {2,4,5} };
+            return idx[i][j];
+        };
+        double g[3][3], gu[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) g[i][j] = e.g[sym(i, j)];
+        double const det =
+              g[0][0] * (g[1][1] * g[2][2] - g[1][2] * g[1][2])
+            - g[0][1] * (g[0][1] * g[2][2] - g[1][2] * g[0][2])
+            + g[0][2] * (g[0][1] * g[1][2] - g[1][1] * g[0][2]);
+        gu[0][0] = (g[1][1] * g[2][2] - g[1][2] * g[1][2]) / det;
+        gu[0][1] = (g[0][2] * g[1][2] - g[0][1] * g[2][2]) / det;
+        gu[0][2] = (g[0][1] * g[1][2] - g[0][2] * g[1][1]) / det;
+        gu[1][1] = (g[0][0] * g[2][2] - g[0][2] * g[0][2]) / det;
+        gu[1][2] = (g[0][1] * g[0][2] - g[0][0] * g[1][2]) / det;
+        gu[2][2] = (g[0][0] * g[1][1] - g[0][1] * g[0][1]) / det;
+        gu[1][0] = gu[0][1]; gu[2][0] = gu[0][2]; gu[2][1] = gu[1][2];
+        double const chi = std::pow(det, -1.0 / 3.0);
+
+        for (int i = 0; i < 3; ++i) {
+            double G = 0.0;
+            for (int j = 0; j < 3; ++j)
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 3; ++b)
+                        G += (gu[i][a] * gu[j][b] - gu[i][j] * gu[a][b] / 3.0)
+                             * e.dg[j][sym(a, b)];
+            G /= chi;
+            largest = std::max(largest, std::abs(G) * M);
+            worst   = std::max(worst, std::abs(grid.values(p, i) - G) * M);
+        }
+    }
+    WARN("M Gammatilde^i on the horizon: up to " << largest << ", largest error "
+         << worst);
+    REQUIRE(largest > 0.05);
+    REQUIRE(worst < 3e-3);
+}
+#endif
 
 TEST_CASE("The horizon of Kerr-Schild initial data has the mass and spin that "
           "were set", "[kerr_schild_horizon]") {

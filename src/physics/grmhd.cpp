@@ -77,6 +77,7 @@
 #include <grace/config/config_parser.hh>
 #include <Kokkos_Core.hpp>
 
+#include <concepts>
 #include <string>
 
 namespace grace{
@@ -438,17 +439,32 @@ static void set_grmhd_initial_data_impl(arg_t ... kernel_args)
                 }) ; 
     Kokkos::fence() ; 
     GRACE_TRACE("Done filling initial data") ; 
-    // Evolved metric needs gammatilde, which is a derivative 
+    // The evolved metric needs Gammatilde^i = - d_j gammatilde^{ij}. For
+    // conformally flat data that is zero, and it is set to exactly zero rather
+    // than to the round-off a finite difference of a constant leaves behind.
+    // Every kind of initial data is taken to be conformally flat unless its
+    // kernel says otherwise through a conformally_flat() member.
     #if GRACE_METRIC_EVOL == GRACE_METRIC_EVOL_Z4 
     {
         Kokkos::fence(); 
+        bool conformally_flat = true ;
+        if constexpr ( requires { { id_kernel.conformally_flat() } -> std::convertible_to<bool> ; } ) {
+            conformally_flat = id_kernel.conformally_flat() ;
+        }
+        GRACE_VERBOSE("Initial data are {}conformally flat.", conformally_flat ? "" : "not ") ;
         auto& idx = variable_list::get().getinvspacings() ; 
         parallel_for( GRACE_EXECUTION_TAG("ID","Z4C_fill_Gammatilde")
                     , MDRangePolicy<Rank<GRACE_NSPACEDIM+1>,default_execution_space>({VEC(0,0,0),0},{VEC(nx+2*ngz,ny+2*ngz,nz+2*ngz),nq})
                     , KOKKOS_LAMBDA (VEC(int const& i, int const& j, int const& k), int const& q)
                     {
-                        std::array<double,3> _idx{idx(0,q),idx(1,q),idx(2,q)} ; 
-                        compute_gamma_tilde<4>(state,VEC(i,j,k),q,_idx,VEC(nx,ny,nz),ngz) ; 
+                        if ( conformally_flat ) {
+                            state(VEC(i,j,k),GAMMATX_+0,q) = 0.0 ;
+                            state(VEC(i,j,k),GAMMATX_+1,q) = 0.0 ;
+                            state(VEC(i,j,k),GAMMATX_+2,q) = 0.0 ;
+                        } else {
+                            std::array<double,3> _idx{idx(0,q),idx(1,q),idx(2,q)} ; 
+                            compute_gamma_tilde<Z4C_DER_ORDER>(state,VEC(i,j,k),q,_idx,VEC(nx+2*ngz,ny+2*ngz,nz+2*ngz)) ; 
+                        }
                     });
     }
     #endif 

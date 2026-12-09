@@ -92,50 +92,99 @@ adm_to_z4c(
     state(VEC(i,j,k),BDRIVERZ_,q) = 0.0 ; 
 }
 
-template< size_t der_order >
+/**
+ * @brief Weights of the first derivative at one node of a stencil.
+ *
+ * The stencil is the N+1 equally spaced nodes 0..N at unit spacing, and the
+ * derivative is that of the polynomial through them, evaluated at node `at`.
+ * With `at` in the middle these are the usual centred weights; anywhere else
+ * they are the one-sided stencil of the same order.
+ */
+template< int N >
+GRACE_HOST_DEVICE GRACE_ALWAYS_INLINE void
+fd_first_derivative_weights(int at, double w[N+1])
+{
+    for( int m=0; m<=N; ++m ) {
+        if( m == at ) {
+            double acc = 0.0 ;
+            for( int l=0; l<=N; ++l ) if( l != at ) acc += 1.0 / double(at - l) ;
+            w[m] = acc ;
+        } else {
+            double num = 1.0, den = 1.0 ;
+            for( int l=0; l<=N; ++l ) {
+                if( l != m && l != at ) num *= double(at - l) ;
+                if( l != m )            den *= double(m - l) ;
+            }
+            w[m] = num / den ;
+        }
+    }
+}
+
+/**
+ * @brief Conformal connection functions of the initial data,
+ *        Gammatilde^i = - d_j gammatilde^{ij}.
+ *
+ * Finite differences of the inverse conformal metric, at the order the
+ * evolution differentiates with, so that the evolved Gammatilde^i starts out
+ * equal to the one the right-hand side derives from the metric.
+ *
+ * Initial data fill every cell of a block, ghost zones included, and the first
+ * right-hand side is evaluated on them as they are, before any boundary
+ * exchange. Gammatilde^i therefore has to be right in the ghost zones too,
+ * where a centred stencil runs off the end of the block; there the stencil is
+ * shifted to stay inside, at the same order. The metric in those cells is the
+ * initial data themselves, so the shifted stencil is as good as the centred
+ * one.
+ *
+ * @param idx          Inverse grid spacings of the block.
+ * @param nx_,ny_,nz_  Extent of the block's storage, ghost zones included.
+ */
+template< int der_order >
 static void GRACE_HOST_DEVICE
 compute_gamma_tilde(
     grace::var_array_t state,
     VEC(int i, int j, int k), int q, std::array<double,GRACE_NSPACEDIM> const& idx
-    , VEC(int nx, int ny, int nz), int ngz
+    , VEC(int nx_, int ny_, int nz_)
 )
 {
     using namespace grace ; 
-    using namespace utils ; 
-    #if 0
-    double const gtxx = state(VEC(i,j,k),GTXX_+0,q);
-    double const gtxy = state(VEC(i,j,k),GTXX_+1,q);
-    double const gtxz = state(VEC(i,j,k),GTXX_+2,q);
-    double const gtyy = state(VEC(i,j,k),GTXX_+3,q);
-    double const gtyz = state(VEC(i,j,k),GTXX_+4,q);
-    double const gtzz = state(VEC(i,j,k),GTXX_+5,q);
+    int const cell[3]   = { VEC(i,j,k) } ;
+    int const extent[3] = { VEC(nx_,ny_,nz_) } ;
 
-    double const gtxxdx = grace::fd_der_bnd_check<der_order,0>(state,GTXX_+0, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[0 ];
-    double const gtxxdy = grace::fd_der_bnd_check<der_order,1>(state,GTXX_+0, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[1 ];
-    double const gtxxdz = grace::fd_der_bnd_check<der_order,2>(state,GTXX_+0, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[2 ];
-    double const gtxydx = grace::fd_der_bnd_check<der_order,0>(state,GTXX_+1, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[0 ];
-    double const gtxydy = grace::fd_der_bnd_check<der_order,1>(state,GTXX_+1, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[1 ];
-    double const gtxydz = grace::fd_der_bnd_check<der_order,2>(state,GTXX_+1, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[2 ];
-    double const gtxzdx = grace::fd_der_bnd_check<der_order,0>(state,GTXX_+2, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[0 ];
-    double const gtxzdy = grace::fd_der_bnd_check<der_order,1>(state,GTXX_+2, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[1 ];
-    double const gtxzdz = grace::fd_der_bnd_check<der_order,2>(state,GTXX_+2, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[2 ];
-    double const gtyydx = grace::fd_der_bnd_check<der_order,0>(state,GTXX_+3, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[0 ];
-    double const gtyydy = grace::fd_der_bnd_check<der_order,1>(state,GTXX_+3, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[1 ];
-    double const gtyydz = grace::fd_der_bnd_check<der_order,2>(state,GTXX_+3, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[2 ];
-    double const gtyzdx = grace::fd_der_bnd_check<der_order,0>(state,GTXX_+4, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[0 ];
-    double const gtyzdy = grace::fd_der_bnd_check<der_order,1>(state,GTXX_+4, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[1 ];
-    double const gtyzdz = grace::fd_der_bnd_check<der_order,2>(state,GTXX_+4, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[2 ];
-    double const gtzzdx = grace::fd_der_bnd_check<der_order,0>(state,GTXX_+5, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[0 ];
-    double const gtzzdy = grace::fd_der_bnd_check<der_order,1>(state,GTXX_+5, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[1 ];
-    double const gtzzdz = grace::fd_der_bnd_check<der_order,2>(state,GTXX_+5, VEC(i,j,k),q,VEC(nx,ny,nz),ngz) * idx[2 ];
-    #endif 
-    // \tilde{\Gamma}^i = - D_j \tilde{\gamma}^{ij}
-    //state(VEC(i,j,k),GAMMATX_+0, q) = gtxz*gtyydz - gtyz*(gtxydz + gtxzdy - 2*gtyzdx) - gtxz*gtyzdy - gtxy*gtyzdz + gtxydy*gtzz - gtyydx*gtzz + gtyy*(gtxzdz - gtzzdx) + gtxy*gtzzdy;
-    //state(VEC(i,j,k),GAMMATX_+1, q) = -(gtxy*gtxzdz) + (gtxxdz - gtxzdx)*gtyz - gtxz*(gtxydz - 2*gtxzdy + gtyzdx) + gtxx*gtyzdz - gtxxdy*gtzz + gtxydx*gtzz + gtxy*gtzzdx - gtxx*gtzzdy;
-    //state(VEC(i,j,k),GAMMATX_+2, q) = -(gtxydy*gtxz) + (-gtxxdz + gtxzdx)*gtyy + gtxz*gtyydx - gtxx*gtyydz + gtxxdy*gtyz - gtxydx*gtyz + gtxy*(2*gtxydz - gtxzdy - gtyzdx) + gtxx*gtyzdy;
-    state(VEC(i,j,k),GAMMATX_+0, q)=0.0;
-    state(VEC(i,j,k),GAMMATX_+1, q)=0.0;
-    state(VEC(i,j,k),GAMMATX_+2, q)=0.0;
+    double Gammat[3] = {0.0, 0.0, 0.0} ;
+    for( int d=0; d<3; ++d ) {
+        // First node of the stencil along d, kept inside the block.
+        int first = cell[d] - der_order/2 ;
+        if( first < 0 ) first = 0 ;
+        if( first > extent[d] - 1 - der_order ) first = extent[d] - 1 - der_order ;
+
+        double w[der_order+1] ;
+        fd_first_derivative_weights<der_order>(cell[d] - first, w) ;
+
+        for( int m=0; m<=der_order; ++m ) {
+            int p[3] = { cell[0], cell[1], cell[2] } ;
+            p[d] = first + m ;
+            double const gxx = state(VEC(p[0],p[1],p[2]),GTXX_+0,q) ;
+            double const gxy = state(VEC(p[0],p[1],p[2]),GTXX_+1,q) ;
+            double const gxz = state(VEC(p[0],p[1],p[2]),GTXX_+2,q) ;
+            double const gyy = state(VEC(p[0],p[1],p[2]),GTXX_+3,q) ;
+            double const gyz = state(VEC(p[0],p[1],p[2]),GTXX_+4,q) ;
+            double const gzz = state(VEC(p[0],p[1],p[2]),GTXX_+5,q) ;
+
+            // gammatilde^{id} for i = x, y, z: column d of the inverse.
+            double const cof[3][3] = {
+                { gyy*gzz - gyz*gyz, gxz*gyz - gxy*gzz, gxy*gyz - gxz*gyy },
+                { gxz*gyz - gxy*gzz, gxx*gzz - gxz*gxz, gxy*gxz - gxx*gyz },
+                { gxy*gyz - gxz*gyy, gxy*gxz - gxx*gyz, gxx*gyy - gxy*gxy }
+            } ;
+            double const det = gxx*cof[0][0] + gxy*cof[0][1] + gxz*cof[0][2] ;
+            double const f = w[m] * idx[d] / det ;
+            for( int a=0; a<3; ++a ) Gammat[a] -= f * cof[a][d] ;
+        }
+    }
+    state(VEC(i,j,k),GAMMATX_+0, q) = Gammat[0] ;
+    state(VEC(i,j,k),GAMMATX_+1, q) = Gammat[1] ;
+    state(VEC(i,j,k),GAMMATX_+2, q) = Gammat[2] ;
 }
 
 }

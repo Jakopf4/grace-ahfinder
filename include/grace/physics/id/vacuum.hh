@@ -112,6 +112,10 @@ struct vacuum_id_t {
         return std::move(id) ; 
     }
 
+    /// Whether the conformal metric is flat, so that the conformal connection
+    /// functions of an evolved spacetime vanish. A Kerr-Schild hole is not.
+    bool conformally_flat() const { return !_is_cks ; }
+
     eos_t   _eos         ;                            //!< Equation of state object 
     grace::coord_array_t<GRACE_NSPACEDIM> _pcoords ;  //!< Physical coordinates of cell centers
     double _rho, _press, _vx, _vy, _vz;               //!< Background state

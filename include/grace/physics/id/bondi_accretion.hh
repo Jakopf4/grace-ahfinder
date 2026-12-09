@@ -292,6 +292,10 @@ struct bondi_id_t {
         return id ; 
     }
 
+    /// The Kerr-Schild slice this sets is not conformally flat: an evolved
+    /// spacetime needs its conformal connection functions computed.
+    bool conformally_flat() const { return false ; }
+
     eos_t _eos ; 
     grace::coord_array_t<GRACE_NSPACEDIM> _pcoords ;
 
