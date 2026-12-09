@@ -291,12 +291,17 @@ TEST_CASE("A stall is accepted only close to a horizon", "[horizon_finder]") {
     // surface has Theta ~ 2/R, so what matters is residual * R.
     kerr_schild_geometry_t ks(1.0, 0.9);
 
+    //
+    // On smooth data Newton converges in the basis, so the bound in force is
+    // the larger of `stall_accept` and `converged_accept`; both are moved here.
+    // What separates the two is the next test.
     auto solve = [&](double stall_accept) {
         strahlkoerper_t s(2, {0.0, 0.0, 0.0}, 1.3 * ks.horizon_radius());
         horizon_config_t cfg;
-        cfg.tolerance      = 1e-14;   // unreachable at l_max = 2
-        cfg.max_iterations = 60;
-        cfg.stall_accept   = stall_accept;
+        cfg.tolerance        = 1e-14;   // unreachable at l_max = 2
+        cfg.max_iterations   = 60;
+        cfg.stall_accept     = stall_accept;
+        cfg.converged_accept = stall_accept;
         return find_horizon(s, analytic_provider(ks), cfg);
     };
 
@@ -316,6 +321,61 @@ TEST_CASE("A stall is accepted only close to a horizon", "[horizon_finder]") {
     auto const tight = solve(0.5 * achieved);
     REQUIRE_FALSE(tight.found);
     REQUIRE(tight.area == 0.0);
+}
+
+TEST_CASE("A solve converged on the projected residual is accepted above the stall bound",
+          "[horizon_finder]") {
+    // max|Theta| is two things added together: the part inside the basis,
+    // which Newton drives to round-off, and the part beyond l_max, which no
+    // choice of coefficients removes. Shortly before a merger the second one
+    // grows past `stall_accept` while the first stays at 1e-14 -- a horizon
+    // that is there and merely under-resolved. Rejecting it loses the horizon
+    // for good, because a failed search restarts from the initial guess.
+    //
+    // Reproduced with a spinning hole whose centre is a fifth of its radius
+    // away from the origin the surface is expanded about. The horizon is then
+    // far from a low-order shape -- an offset d costs (d/R)^l -- while the
+    // data is smooth, so at l_max = 3 the truncation is large and the solve is
+    // still exact inside the basis.
+    kerr_schild_geometry_t ks(
+        make_kerr_schild_hole(1.0, {0.0, 0.0, 0.6}, {0.4, 0.0, 0.0}, 0.5));
+
+    auto solve = [&](double stall_accept, double converged_accept) {
+        strahlkoerper_t s(3, {0.0, 0.0, 0.0}, 1.3 * ks.horizon_radius());
+        horizon_config_t cfg;
+        cfg.tolerance        = 1e-14;   // unreachable at l_max = 3
+        cfg.max_iterations   = 60;
+        cfg.stall_accept     = stall_accept;
+        cfg.converged_accept = converged_accept;
+        return find_horizon(s, analytic_provider(ks), cfg);
+    };
+
+    auto const ref = solve(1.0, 1.0);
+    REQUIRE(ref.found);
+    double const achieved = ref.residual * ref.mean_radius;
+    INFO("residual " << ref.residual << ", projected " << ref.projected_residual
+         << ", residual * radius " << achieved);
+    // The premise: converged inside the basis, far from it outside.
+    REQUIRE(ref.projected_residual < 1e-6 * ref.residual);
+    REQUIRE(achieved > 1e-4);
+
+    // The stall bound alone would refuse this surface; the bound for converged
+    // solves admits it, and what comes back is the same surface.
+    auto const admitted = solve(0.5 * achieved, 2.0 * achieved);
+    REQUIRE(admitted.found);
+    REQUIRE(admitted.status == horizon_status_t::stalled);
+    REQUIRE_THAT(admitted.area, Catch::Matchers::WithinRel(ref.area, 1e-12));
+    REQUIRE_THAT(admitted.residual, Catch::Matchers::WithinRel(ref.residual, 1e-9));
+
+    // It is still a bound: beyond it the surface is refused, with no
+    // diagnostics.
+    auto const refused = solve(0.5 * achieved, 0.9 * achieved);
+    REQUIRE_FALSE(refused.found);
+    REQUIRE(refused.area == 0.0);
+
+    // And it only ever loosens: set below the stall bound it changes nothing.
+    auto const unchanged = solve(2.0 * achieved, 0.1 * achieved);
+    REQUIRE(unchanged.found);
 }
 
 TEST_CASE("A growing residual is diagnosed as divergence, not as a stall",
@@ -425,6 +485,20 @@ TEST_CASE("A two-cycle across a step in the data stalls instead of running out",
         double max_abs = 0.0;
         for (auto const& t : th) max_abs = std::max(max_abs, std::abs(t.theta_out));
         REQUIRE_THAT(max_abs, Catch::Matchers::WithinRel(r.residual, 1e-12));
+
+        // The cycle has not converged in the basis -- the step shifts Theta
+        // uniformly, so what is left is all l = 0 -- and the looser bound for
+        // converged solves must therefore not apply to it. With the stall bound
+        // moved below what this surface achieves it is refused, however loose
+        // `converged_accept` is.
+        INFO("projected residual " << r.projected_residual);
+        REQUIRE(r.projected_residual > 0.1 * r.residual);
+        strahlkoerper_t s2(4, {0.0, 0.0, 0.0}, 2.1);
+        horizon_config_t tight = cfg;
+        tight.stall_accept     = 0.5 * r.residual * r.mean_radius;
+        tight.converged_accept = 1.0;
+        auto const refused = find_horizon(s2, stepped, tight);
+        REQUIRE_FALSE(refused.found);
     }
 }
 

@@ -118,6 +118,7 @@ horizon_manager_impl_t::horizon_manager_impl_t() {
         entry->solver.tolerance         = h["tolerance"].as<double>();
         entry->solver.max_iterations    = h["max_iterations"].as<int>();
         entry->solver.max_relative_step = h["max_relative_step"].as<double>();
+        entry->solver.converged_accept  = h["converged_accept"].as<double>();
         entry->solver.verbose           = _verbose;
 
         int const per = h["find_every"].as<int>();

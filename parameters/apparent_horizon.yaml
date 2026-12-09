@@ -232,6 +232,31 @@ apparent_horizon:
           the surface outside the grid; AHFinderDirect applies the same limit
           for the same reason.
 
+      converged_accept:
+        type: double
+        range: "(0,*)"
+        default: 1.0e-2
+        description: >
+          Largest residual * mean radius at which a solve that has converged on
+          the projected residual still counts as found.
+
+          The output has two residuals.  `residual_projected` is the part of
+          the expansion inside the spherical-harmonic basis, which is what the
+          Newton solve reduces and what AHFinderDirect reports; `residual` adds
+          the part beyond l_max, which no choice of coefficients removes.  A
+          solve whose projected residual is below `tolerance` (or at round-off)
+          has converged, and is reported as found with status "stalled" as long
+          as the total residual times the mean radius stays below this bound.
+
+          The bound matters around a merger, where the horizons are distorted
+          enough that the unresolved part grows to several 1e-3 / R while the
+          projected residual stays at round-off.  1e-2 keeps the unresolved
+          part of the expansion under one percent of 1/R; the area is then
+          still good to roughly 1e-4.  Raise l_max rather than this bound if
+          the reported residual is larger than you want.  Solves that have not
+          converged on the projected residual keep the fixed, tighter bound of
+          1e-3.
+
       track_center:
         type: bool
         default: true

@@ -120,7 +120,10 @@ inline char const* to_string(horizon_status_t s) {
 }
 
 struct horizon_config_t {
-    double tolerance         = 1e-10;  ///< Convergence threshold on max|Theta|.
+    /// Convergence threshold. On max|Theta| it gives a clean convergence; a
+    /// solve that stops improving with only max|P Theta| below it is accepted
+    /// as `stalled`, subject to `converged_accept`.
+    double tolerance         = 1e-10;
     /// Value the expansion is driven to. Zero is an apparent horizon; a
     /// positive value is a constant-expansion surface, which is what horizon
     /// pretracking searches over. Zero reproduces the plain solve exactly.
@@ -177,6 +180,29 @@ struct horizon_config_t {
     /// from any horizon -- on a surface cutting through a puncture, say --
     /// would be reported as a find.
     double stall_accept = 1e-3;
+    /// The same bound for a solve that has *converged in the basis*: one whose
+    /// max|P Theta| is below `tolerance`, or at round-off. Newton has then
+    /// solved the problem it was given -- this is what AHFinderDirect calls
+    /// converged -- and what is left in max|Theta| is content the basis cannot
+    /// represent, which measures how well l_max resolves the surface rather
+    /// than whether there is one.
+    ///
+    /// That is a different question from the one `stall_accept` answers, and
+    /// it needs a looser answer. Shortly before a merger the individual
+    /// horizons, and just after it the common one, are distorted enough that
+    /// the unresolved part exceeds 1e-3 / R while max|P Theta| sits at 1e-14
+    /// (measured on an equal-mass binary at l_max 12: 3.4e-3 against 1.1e-14 at
+    /// the first rejection). Rejecting those loses a horizon that is there --
+    /// and for good, since a failed search restarts from the initial guess.
+    ///
+    /// Still a bound, because P Theta = 0 has solutions that are not horizons:
+    /// the projection can be zeroed on a surface whose expansion is anything
+    /// but small. 1e-2 keeps the unresolved part of Theta under one percent of
+    /// 1/R, where the area is still good to roughly 1e-4.
+    ///
+    /// Only ever loosens: the bound applied is the larger of this and
+    /// `stall_accept`.
+    double converged_accept = 1e-2;
 
     /// Largest mean radius the surface may reach, as a multiple of its starting
     /// mean radius. Guards the Theta -> 2/r trap described under `runaway`:
@@ -514,8 +540,25 @@ inline horizon_result_t find_horizon(
             // that has grown ever since one good iterate be declared found --
             // the very routing of growth into acceptance that the single
             // streak exists to prevent.
-            if (max_abs * mean_h < cfg.stall_accept
-                && best.residual * best.mean_h < cfg.stall_accept
+            //
+            // How small is small depends on why the solve stopped. If Newton
+            // has converged on what it acts on -- max|P Theta| below the
+            // tolerance, or at round-off where nothing is left to reduce --
+            // the surface solves the discrete problem and max|Theta| is only
+            // what l_max cannot represent: `converged_accept` applies. If it
+            // has not, as in a two-cycle, max|Theta| is all there is to go on
+            // and the tighter `stall_accept` stays.
+            auto const in_basis = [&](double projected, double radius) {
+                return projected < cfg.tolerance
+                    || projected * radius < roundoff_floor;
+            };
+            bool const converged_in_basis = in_basis(progress, mean_h)
+                                         && in_basis(best.projected, best.mean_h);
+            double const accept = converged_in_basis
+                                ? std::max(cfg.stall_accept, cfg.converged_accept)
+                                : cfg.stall_accept;
+            if (max_abs * mean_h < accept
+                && best.residual * best.mean_h < accept
                 && no_progress_streak >= cfg.max_stall_iterations) {
                 res.status = horizon_status_t::stalled;
                 res.found  = true;
