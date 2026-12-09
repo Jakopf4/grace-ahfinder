@@ -601,6 +601,10 @@ horizon_result_t horizon_manager_impl_t::find_now(int i) {
         // bad step poison every later attempt.
         e.reseed();
         e.ever_found = false;
+        // The next find starts from a fresh guess, so the surface it produces
+        // is not a continuation of the last one and must not be differenced
+        // against it.
+        e.has_flux_prev = false;
     }
 
     record_outcome(e, e.last.found);
@@ -704,6 +708,23 @@ void horizon_manager_impl_t::compute_fluxes(horizon_entry_t& e) {
     // collocation points here are the ones the solve converged on.
     std::vector<matter_point_t> matter;
     auto const pts = e.surface.collocation_points();
+
+    // A horizon that moves through the grid sweeps matter up as well as having
+    // it flow in, so the rates need its coordinate velocity. Difference the
+    // surface against the previous find; without one -- the first find, the
+    // first after a failure or a restart -- the horizon is taken to be at rest
+    // for this one sample.
+    double const t = grace::runtime::get().time();
+    std::vector<std::array<double,3>> velocity;
+    if (e.has_flux_prev)
+        velocity = surface_point_velocity(e.flux_prev_points, pts, t - e.flux_prev_time);
+    if (velocity.empty() && _want_fluxes)
+        GRACE_INFO("AH [{}]: no earlier surface to difference against; the "
+                   "fluxes of this find treat the horizon as at rest.", e.name);
+    e.flux_prev_points = pts;
+    e.flux_prev_time   = t;
+    e.has_flux_prev    = true;
+
     if (!(*_matter)(pts, matter)) {
         GRACE_WARN("AH [{}]: matter sampling failed on the horizon; fluxes not "
                    "computed this step.", e.name);
@@ -713,7 +734,8 @@ void horizon_manager_impl_t::compute_fluxes(horizon_entry_t& e) {
     std::vector<adm_point_t> geom;
     if (!(*_provider)(pts, geom)) return;
 
-    auto const f = horizon_fluxes(e.surface, geom, matter, e.last.centroid);
+    auto const f = horizon_fluxes(e.surface, geom, matter, e.last.centroid,
+                                  velocity.empty() ? nullptr : &velocity);
 
     // The two blocks are independently gated, so copy across only what was
     // asked for: reporting a flux computed without the lapse and shift would be

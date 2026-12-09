@@ -36,11 +36,13 @@
 #include <grace/IO/spherical_surfaces.hh>
 
 #include <grace/IO/diagnostics/black_hole_diagnostics.hh>
-#include <grace/physics/horizon_flux_integrand.hh>
+#include <grace/IO/diagnostics/bh_sphere_fluxes.hh>
+#include <grace/system/grace_runtime.hh>
 
 #include <array>
 #include <vector>
 #include <string> 
+#include <unordered_map>
 
 namespace grace {
 
@@ -61,6 +63,27 @@ bh_diagnostics::compute_local_fluxes(
     // initialize local flux array
     std::array<double,n_fluxes> flux_loc = {0.,0.,0.,0.} ; 
 
+    // fetch coord system 
+    auto const& coord_system = grace::coordinate_system::get() ;
+    bool const is_cks = coord_system.get_is_cks() ;
+    double const bh_spin = is_cks ? coord_system.get_bh_spin() : 0.0 ;
+
+    // A detector that follows a hole moves through the grid, and then the
+    // rates need its velocity: it sweeps matter up as well as having it flow
+    // through. The velocity comes from the detector's last two positions, kept
+    // here from one output to the next. This runs before the early return
+    // below so that every rank keeps the same history, whether or not it owns
+    // points of the sphere on this output. Not checkpointed: after a restart a
+    // moving detector is taken to be at rest until it has moved once.
+    static std::unordered_map<std::string, detector_history_t> history ;
+    detector_motion_t motion{} ;
+    if (!is_cks) {
+        motion = track_detector_motion(
+            history[detector.name],
+            detector_state_t{ detector.center, detector.radius,
+                              grace::runtime::get().time() }) ;
+    }
+
     // if no local points return 
     if (npoints == 0 ) return flux_loc ; 
 
@@ -69,9 +92,6 @@ bh_diagnostics::compute_local_fluxes(
     auto ivals = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ivals_d);
     auto ivals_aux = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ivals_aux_d);
 
-
-    // fetch coord system 
-    auto const& coord_system = grace::coordinate_system::get() ;
 
     // local reduction 
     for(int i=0; i<npoints; ++i) {
@@ -163,60 +183,28 @@ bh_diagnostics::compute_local_fluxes(
         auto y = detector.points_h[ip].second[1] ; 
         auto z = detector.points_h[ip].second[2] ; 
 
-        double sth = sin(theta) ;
-        double sph = sin(phi)   ;
-        double cph = cos(phi)   ;
-
-        // Direction of the outward normal and of the azimuthal generator, in
-        // the coordinates the metric is expressed in. On a coordinate sphere
-        // "outward" is dr, so `dir` is the gradient dr/dx^i and the surface
-        // measure carries the r^2 sqrt(gamma) (or its CKS equivalent).
-        double dir[3], phi_dir[3], sqrtmdet ;
-        if ( coord_system.get_is_cks() ) {
-            double a = coord_system.get_bh_spin() ;
-            double a2 = SQR(a) ;
-            double rad2 = SQR(x) + SQR(y) + SQR(z) ;
-            double r2 = SQR(r) ;
-
-            dir[0] = r*x/(2.0*r2 - rad2 + a2) ;
-            dir[1] = r*y/(2.0*r2 - rad2 + a2) ;
-            dir[2] = (r*z + a2 * z / r) / (2.0*r2 - rad2 + a2) ;
-
-            phi_dir[0] = (-r*sph-a*cph)*sth ;
-            phi_dir[1] = ( r*cph-a*sph)*sth ;
-            phi_dir[2] = 0.0 ;
-
-            sqrtmdet = (r2 + SQR(a*cos(theta))) ;
-        } else {
-            dir[0] = x/r ;
-            dir[1] = y/r ;
-            dir[2] = z/r ;
-
-            phi_dir[0] = (-r*sph)*sth ;
-            phi_dir[1] = ( r*cph)*sth ;
-            phi_dir[2] = 0.0 ;
-
-            sqrtmdet = r * r * metric.sqrtg() ;
-        }
-
-        // The MHD algebra itself lives in one place, shared with the
-        // apparent-horizon flux integrals, which differ only in the direction
-        // and the measure.
-        auto const fi = flux_integrand(
+        // The radial direction, the rotation generator, the measure and the
+        // MHD algebra all live in bh_sphere_fluxes.hh, shared with the
+        // apparent-horizon fluxes. The position is taken relative to the
+        // detector's own centre: a detector that follows a hole is not centred
+        // on the origin.
+        std::array<double,3> const x_rel{ x - detector.center[0],
+                                          y - detector.center[1],
+                                          z - detector.center[2] } ;
+        auto const fi = bh_sphere_fluxes_at(
             metric, mhd_primitives_t{rho, eps, press, {vx,vy,vz}, {bx,by,bz}},
-            dir, phi_dir) ;
+            r, theta, phi, x_rel, is_cks, bh_spin, motion) ;
 
         double const domega = detector.weights_h[ip] ;
         report_nan("domega",domega) ;
-        report_nan("sqrtmdet",sqrtmdet) ;
         // accretion rate
-        flux_loc[0] += domega * sqrtmdet * fi.mdot ;
+        flux_loc[0] += domega * fi.mdot ;
         // energy flux
-        flux_loc[1] += domega * sqrtmdet * fi.edot ;
+        flux_loc[1] += domega * fi.edot ;
         // angular momentum flux
-        flux_loc[2] += domega * sqrtmdet * fi.ldot ;
+        flux_loc[2] += domega * fi.ldot ;
         // magnetic flux
-        flux_loc[3] += domega * sqrtmdet * fi.phi_B ;
+        flux_loc[3] += domega * fi.phi_B ;
 
     }
 

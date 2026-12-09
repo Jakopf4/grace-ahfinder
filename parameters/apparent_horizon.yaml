@@ -44,20 +44,41 @@ apparent_horizon:
     default: false
     description: >
       Integrate the rest-mass, energy, angular-momentum and magnetic fluxes
-      over each horizon once it has been found, and write them as the last five
-      series columns (mdot, edot, ldot, phi_B, phi_B_signed).
+      over each horizon once it has been found, and write them as series
+      columns (mdot, edot, ldot, edot_em, ldot_em, phi_B, phi_B_signed).
 
-      The integrands are the same ones bh_diagnostics evaluates on a coordinate
-      sphere; what differs is that they are taken here on the horizon itself,
-      with its own unit normal and proper area element, rather than on an
-      r = const sphere with a radial normal.
+      These are the quantities bh_diagnostics reports on a coordinate sphere,
+      taken on the horizon itself: with its own unit normal and proper area
+      element, the lapse, and the horizon's own motion through the grid.  Each
+      rate is per unit coordinate time,
 
-      mdot is positive for inflow, so an accreting hole reports a positive
-      accretion rate.  phi_B is the (1/2)|b^n u^t - b^t u^n| form used for
-      Blandford-Znajek, i.e. half the absolute flux.  phi_B_signed is the plain
-      integral of B^i s_i, which vanishes identically by div B = 0 and is kept
-      as a live check on the divergence constraint and on the interpolation onto
-      the surface -- if it drifts away from zero, distrust phi_B on that step.
+        mdot = - integral alpha  rho (u^i - u^t w^i)        s_i dA
+        edot = - integral alpha (T^i_t   - T^t_t   w^i)     s_i dA
+        ldot = + integral alpha (T^i_phi - T^t_phi w^i)     s_i dA
+
+      with s_i the unit normal, dA the proper area element and w^i the
+      coordinate velocity of the horizon.  w^i is the difference of the surface
+      against the previous find, so the first find -- and the first after a
+      failed search or a restart -- has none and treats the horizon as at rest.
+
+      Signs follow bh_diagnostics: mdot is positive for inflow, so an accreting
+      hole reports a positive accretion rate, while edot and ldot count what
+      *leaves* the hole.  Accreting matter therefore gives edot < 0, energy
+      extracted from the hole gives a positive edot_em, and the accretion
+      efficiency is (mdot + edot) / mdot.  edot_em and ldot_em are the
+      electromagnetic parts; the matter parts are the differences.  ldot is
+      about the z axis through the horizon's centroid.
+
+      phi_B is the (1/2)|b^n u^t - b^t u^n| form used for Blandford-Znajek,
+      i.e. half the absolute flux, (1/2) integral |B^i s_i| dA.  phi_B_signed
+      is the plain integral of B^i s_i, which vanishes identically by
+      div B = 0 and is kept as a live check on the divergence constraint and on
+      the interpolation onto the surface -- if it drifts away from zero,
+      distrust phi_B on that step.
+
+      edot and ldot are fluxes of conserved quantities only where d/dt and the
+      rotation are symmetries of the spacetime: on a settled hole, not through
+      a merger.
 
       Off by default: a vacuum run has nothing to integrate, and this costs two
       extra collective samples per find.  Setting it is an assertion that the

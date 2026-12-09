@@ -1,7 +1,16 @@
 bh_diagnostics:
   type: schema 
   description: >
-    BH diagnostics 
+    Fluxes through detector spheres around a black hole: Mdot, Edot, Ldot and
+    Phi, one file per quantity and detector. All are rates per unit coordinate
+    time. Mdot is the rest mass entering the sphere; Edot and Ldot are the
+    energy and the angular momentum about the z axis leaving it, so accretion
+    gives Edot < 0 and the efficiency is (Mdot + Edot) / Mdot; Phi is half the
+    absolute magnetic flux. On a grid in Kerr-Schild coordinates the detector
+    is a surface of constant Kerr-Schild radius. A detector that follows an
+    apparent horizon moves through the grid, and its velocity -- taken from
+    its last two positions -- is accounted for: the rates include what the
+    sphere sweeps up.
   
   detector_names:
     type: list 

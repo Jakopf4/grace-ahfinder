@@ -118,6 +118,14 @@ struct horizon_entry_t {
     /// buy quadratic extrapolation, which the jump guard makes pointless.
     std::array<double,3> prev_centroid{};
     bool                 has_prev_centroid = false;
+    /// Collocation points of the previous successful find and the time it was
+    /// made at: the flux integrals difference the surface against them to get
+    /// the horizon's coordinate velocity. Only meaningful between consecutive
+    /// finds, so a failed search clears it. Not checkpointed -- the first find
+    /// after a restart has no history and treats the horizon as at rest.
+    std::vector<std::array<double,3>> flux_prev_points;
+    double                            flux_prev_time = 0.0;
+    bool                              has_flux_prev  = false;
     /// Whether the *previous* attempt succeeded, i.e. whether the current shape
     /// is worth warm-starting from. Reset on every failure.
     bool             ever_found = false;
