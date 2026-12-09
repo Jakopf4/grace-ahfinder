@@ -37,6 +37,7 @@
 #include <grace/IO/diagnostics/outflow_diagnostics.hh>
 
 #include <grace/physics/eos/eos_storage.hh>
+#include <grace/physics/matter_binding.hh>
 
 #include <grace/utils/reductions.hh>
 
@@ -67,11 +68,10 @@ outflows::compute_local_fluxes(
     // if no local points return
     if (npoints == 0 ) return flux_loc ;
 
-    // h_infinity for the Bernoulli criterion: the minimum specific enthalpy the
-    // active EOS can reach (1 for ideal-gas / piecewise-polytrope; >1 at the cold
-    // table's low-density bound for a tabulated backbone). Material is unbound when
-    // -h u_t > h_min, i.e. it carries enough energy to escape after cooling to h_min.
-    double const h_min = grace::eos::get().enthalpy_minimum() ;
+    // Bernoulli test: unbound when -h u_t exceeds h_inf, the enthalpy the matter has once cold
+    // and dilute at the electron fraction it keeps (tabulated EOS: per point, see
+    // enthalpy_at_infinity.hh). Not the smallest enthalpy of the table, which is the c2p's bracket.
+    auto const& eos_store = grace::eos::get() ;
 
 
     // copy to host 
@@ -122,6 +122,7 @@ outflows::compute_local_fluxes(
                 , zy{ivals_aux(i,loc_aux_idx_t::ZYL)}
                 , zz{ivals_aux(i,loc_aux_idx_t::ZZL)} ;
         #endif 
+        double const ye = ivals_aux(i,loc_aux_idx_t::YEL) ;
         #if GRACE_METRIC_EVOL != GRACE_METRIC_EVOL_Z4
         metric_array_t metric{
             {gxx,gxy,gxz,gyy,gyz,gzz}, {betax,betay,betaz}, alp
@@ -149,27 +150,28 @@ outflows::compute_local_fluxes(
         double const vty = (alp) * zy - W * metric.beta(1); 
         double const vtz = (alp) * zz - W * metric.beta(2); 
 
-        // vt^r 
-        double vtr = vtx * x/r + vty * y/r + vtz * z/r ; 
+        // vt^r, with the radial direction taken from the detector's own
+        // centre: a detector need not be centred on the origin.
+        double vtr = ( vtx * (x - detector.center[0])
+                     + vty * (y - detector.center[1])
+                     + vtz * (z - detector.center[2]) ) / r ; 
 
         // mass flux = sqrtg D \tilde{v}^r
         double const mass_flux = metric.sqrtg() * rho * vtr ; 
 
-        // u_t = W ( - alpha + beta_i v^i )
-        auto const W_beta_v = metric.contract_vec_vec(metric._beta, {zx,zy,zz}) ; 
-        auto const u_t = W_beta_v - W * alp ; 
-
-        // h = 1 + eps + P/rho 
-        double const h = 1 + eps + press/rho ; 
+        // Bound or unbound: the criteria of matter_binding.hh, the same ones
+        // the volume integrals of bound and unbound mass use.
+        auto const binding = matter_binding(metric, rho, eps, press, {zx,zy,zz},
+                                            eos_store.enthalpy_at_infinity(ye)) ;
 
         // angular integral element
         double const domega = detector.weights_h[ip] ; 
 
-        if ( u_t < -1.0 ) {
+        if ( binding.unbound_geo ) {
             flux_loc[diag_var_idx_t::GEO_UNBOUND] += r * r * domega * mass_flux ; 
         }
 
-        if ( h*u_t < -h_min ) {
+        if ( binding.unbound_bern ) {
             flux_loc[diag_var_idx_t::BERN_UNBOUND] += r * r * domega * mass_flux ;
         }
 

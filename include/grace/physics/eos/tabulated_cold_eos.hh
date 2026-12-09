@@ -170,6 +170,8 @@ public:
     double eos_rhomin, eos_rhomax ;
     double baryon_mass, energy_shift ;
     double h_minimum ;
+    //! Read-only access to the rows (h_inf of the Bernoulli test is their minimum).
+    cold_eos_linterp_t const& table() const { return cold_table ; }
 } ;
 
 } /* namespace grace */

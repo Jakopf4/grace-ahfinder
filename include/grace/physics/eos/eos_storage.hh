@@ -39,6 +39,7 @@
 #include <grace/physics/eos/tabulated_cold_eos.hh>
 #include <grace/physics/eos/ideal_gas_eos.hh>
 #include <grace/physics/eos/tabulated_eos.hh>
+#include <grace/physics/eos/enthalpy_at_infinity.hh>
 
 #include <Kokkos_Core.hpp>
 
@@ -134,10 +135,9 @@ class eos_storage_t {
     /**
      * @brief Minimum specific enthalpy h_min of the *active* EOS.
      *
-     * Dispatches on the configured eos_type so non-templated callers (e.g. the
-     * outflow diagnostic) can query it. Used as h_infinity in the Bernoulli
-     * unbound criterion -h u_t > h_min: for a finite-temperature / tabulated
-     * EOS h asymptotes to this floor, not to 1.
+     * Dispatches on the configured eos_type so non-templated callers can query it.
+     * It is the c2p's lower bound over the whole table, not the enthalpy matter has far
+     * away; the Bernoulli test uses enthalpy_at_infinity instead.
      */
     double GRACE_ALWAYS_INLINE
     enthalpy_minimum() {
@@ -155,6 +155,20 @@ class eos_storage_t {
         ERROR("Unknown eos_type in enthalpy_minimum().") ;
         return 1.0 ;
     }
+    //**************************************************************************************************
+    /**
+     * @brief Bernoulli h_inf of the active EOS at proton fraction yp = Y_e (host only).
+     *
+     * Tabulated EOS: linear in yp between the cold, dilute values built from the table nodes
+     * at start-up (see enthalpy_at_infinity.hh).  Hybrid with a tabulated backbone: the
+     * minimum over the cold table.  Piecewise polytrope and ideal gas: 1.
+     */
+    double GRACE_ALWAYS_INLINE
+    enthalpy_at_infinity(double const yp) const {
+        return _h_inf(yp) ;
+    }
+    //! The whole of h_inf(Y_p), e.g. to copy it to the device with on_device().
+    enthalpy_at_infinity_t const& enthalpy_at_infinity() const { return _h_inf ; }
     //**************************************************************************************************
  private:
     //**************************************************************************************************
@@ -180,6 +194,8 @@ class eos_storage_t {
     tabulated_eos_t _tabulated ;
     //! The ideal gas EOS object.
     ideal_gas_eos_t _gammalaw ;
+    //! Bernoulli h_inf(Y_p) of the active EOS; host data, copied to the device on request.
+    enthalpy_at_infinity_t _h_inf ;
     //! Give access.
     friend class utils::singleton_holder<eos_storage_t, memory::default_create>  ;
     //! Give access.

@@ -15,11 +15,26 @@ mhd_diagnostics:
     default: -1 
     range: "[-1,*)"
     description: >
-      How often to compute, -1 means never! For now these are just disk  mass 
+      How often to compute, -1 means never! These are the rest-mass volume
+      integrals. grmhd_diagnostics.dat holds disk_mass (the mass above
+      disk_mass_rho_threshold), total_mass, and the mass that left through
+      the outer boundary. grmhd_bound_mass.dat splits the mass above the
+      threshold into bound and unbound matter outside the apparent horizons,
+      by the geodesic criterion (unbound if u_t < -1) and by the Bernoulli
+      criterion (unbound if h u_t < -h_inf, the enthalpy of cold, dilute
+      matter of the same electron fraction), and reports the mass inside the
+      horizons separately: bound + unbound + in_horizon = disk_mass.
+      grmhd_angular_momentum.dat has the angular momentum about the coordinate
+      origin (Jx, Jy, Jz, from the conserved momentum density) of the same
+      classes of matter, and of all the matter on the grid. Only
+      horizons the apparent-horizon finder currently has are left out; without
+      the finder, matter inside a hole is counted as bound or unbound.
 
   disk_mass_rho_threshold:
     type: double 
     default: 1e-12 
     range: "(*,*)"
     description: >
-      When computing disk mass, integrate only for rho>threshold
+      When computing disk mass, and the bound and unbound mass, integrate
+      only for rho>threshold. This is what keeps the atmosphere out: at rest
+      it would count as bound.

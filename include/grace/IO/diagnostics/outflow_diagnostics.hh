@@ -64,7 +64,7 @@ struct outflows:
     } ; 
     #endif 
     enum loc_aux_idx_t : int { 
-        RHOL=0, EPSL, PRESSL, ZXL, ZYL, ZZL, NUM_AUX
+        RHOL=0, EPSL, PRESSL, ZXL, ZYL, ZZL, YEL, NUM_AUX
     };
     enum diag_var_idx_t : int {
         GEO_UNBOUND=0, BERN_UNBOUND, TOT, N_DIAG_VARS
@@ -83,7 +83,7 @@ struct outflows:
         #else 
         this->var_interp_idx = std::vector<int>({GTXX_, GTXY_, GTXZ_, GTYY_, GTYZ_, GTZZ_, CHI_, BETAX_, BETAY_, BETAZ_, ALP_});
         #endif
-        this->aux_interp_idx = std::vector<int>({RHO_,EPS_,PRESS_,ZVECX_,ZVECY_,ZVECZ_});
+        this->aux_interp_idx = std::vector<int>({RHO_,EPS_,PRESS_,ZVECX_,ZVECY_,ZVECZ_,YE_});
     }
 
     std::array<double,n_fluxes> 

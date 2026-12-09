@@ -137,10 +137,26 @@ in ``./output_scalar/`` alongside the scalar reductions:
   integrals on each registered ADM sphere; Z4 metric evolution only.
 - ``outflows``: ejecta mass-flux integrals on each registered sphere —
   ``Mdot_unbound_geo``, ``Mdot_unbound_bern``, ``Mdot_tot``.
-- ``bh_diagnostics``: per-BH horizon-flux scalars — ``Mdot``, ``Edot``,
-  ``Ldot``, ``Phi`` (magnetic flux).
-- ``mhd_diagnostics``: GRMHD bulk diagnostics in ``grmhd_diagnostics.dat``
-  (disk mass over a configurable rho threshold, etc.).
+- ``bh_diagnostics``: fluxes through each registered detector sphere, per
+  unit coordinate time — ``Mdot`` (rest mass entering the sphere),
+  ``Edot`` and ``Ldot`` (energy and angular momentum about the z axis
+  leaving it, so accretion gives ``Edot < 0`` and the efficiency is
+  ``(Mdot + Edot) / Mdot``), and ``Phi`` (half the absolute magnetic
+  flux). A detector that follows a moving hole is treated as a moving
+  surface: the rates include what it sweeps up.
+- ``mhd_diagnostics``: rest-mass volume integrals. ``grmhd_diagnostics.dat``
+  has the mass above a configurable rho threshold (``disk_mass``), the
+  total, and the mass that left through the outer boundary.
+  ``grmhd_bound_mass.dat`` splits the mass above the threshold into
+  bound and unbound matter outside the apparent horizons, by the
+  geodesic (:math:`u_t < -1`) and the Bernoulli
+  (:math:`h u_t < -h_\infty`) criterion, and reports the mass inside
+  the horizons separately; the same two criteria as the ``outflows``
+  fluxes. :math:`h_\infty` is the specific enthalpy the matter has once
+  it is cold and dilute: 1 for an ideal gas or a piecewise polytrope, and
+  for a tabulated equation of state a function of the electron fraction
+  taken from the table's coldest isotherm (printed at start-up). ``grmhd_angular_momentum.dat`` has the angular momentum about
+  the coordinate origin of the same classes of matter.
 - ``mag_energy``: domain-integrated electromagnetic energy in
   ``E_em.dat``.
 - ``co_tracker``: compact-object positions.

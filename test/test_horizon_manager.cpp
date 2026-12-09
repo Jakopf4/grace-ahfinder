@@ -25,6 +25,16 @@
 #include <grace/physics/grmhd_helpers.hh>
 #include <grace/parallel/mpi_wrappers.hh>
 #include <grace/physics/analytic_geometry.hh>
+#include <grace/IO/diagnostics/bound_mass.hh>
+#include <grace/IO/diagnostics/black_hole_diagnostics.hh>
+#include <grace/IO/diagnostics/outflow_diagnostics.hh>
+#include <grace/physics/eos/eos_storage.hh>
+#include <grace/physics/id/kerr_schild.hh>
+
+#include "schwarzschild_flows.hh"
+#include <grace/amr/grace_amr.hh>
+#include <grace/data_structures/grace_data_structures.hh>
+#include <grace/coordinates/coordinate_systems.hh>
 #include <grace/system/grace_runtime.hh>
 
 #include <cmath>
@@ -45,6 +55,43 @@ std::vector<std::string> read_lines(std::filesystem::path const& p) {
     for (std::string l; std::getline(f, l); ) out.push_back(l);
     return out;
 }
+
+/// The evolved and auxiliary arrays, on the host, for a test that writes matter
+/// onto the grid. `upload()` sends the host copies to the device; whatever was
+/// there before is put back when this goes out of scope, because the other
+/// cases share the grid.
+struct grid_fields_t {
+    using host_view_t = Kokkos::View<double*****, Kokkos::HostSpace>;
+
+    grid_fields_t()
+        : state(Kokkos::create_mirror_view(grace::variable_list::get().getstate()))
+        , aux(Kokkos::create_mirror_view(grace::variable_list::get().getaux()))
+    {
+        Kokkos::deep_copy(state, grace::variable_list::get().getstate());
+        Kokkos::deep_copy(aux, grace::variable_list::get().getaux());
+        _state_saved = host_view_t("state_saved", state.extent(0), state.extent(1),
+                                   state.extent(2), state.extent(3), state.extent(4));
+        _aux_saved   = host_view_t("aux_saved", aux.extent(0), aux.extent(1),
+                                   aux.extent(2), aux.extent(3), aux.extent(4));
+        Kokkos::deep_copy(_state_saved, state);
+        Kokkos::deep_copy(_aux_saved, aux);
+    }
+    ~grid_fields_t() {
+        Kokkos::deep_copy(state, _state_saved);
+        Kokkos::deep_copy(aux, _aux_saved);
+        upload();
+    }
+    void upload() {
+        Kokkos::deep_copy(grace::variable_list::get().getstate(), state);
+        Kokkos::deep_copy(grace::variable_list::get().getaux(), aux);
+    }
+
+    decltype(Kokkos::create_mirror_view(grace::variable_list::get().getstate())) state;
+    decltype(Kokkos::create_mirror_view(grace::variable_list::get().getaux()))   aux;
+
+private:
+    host_view_t _state_saved, _aux_saved;
+};
 
 }  // namespace
 
@@ -949,4 +996,448 @@ TEST_CASE("The horizon is found with every per-point field retained",
     double worst = 0.0;
     for (double v : r.fields.expansion) worst = std::max(worst, std::abs(v));
     REQUIRE_THAT(worst, Catch::Matchers::WithinRel(r.residual, 1e-12));
+}
+
+//---------------------------------------------------------------------------
+// Volume integrals of bound and unbound mass, outside the located horizon.
+//---------------------------------------------------------------------------
+
+TEST_CASE("Bound and unbound mass are integrated outside the horizon",
+          "[horizon_manager][bound_mass]") {
+    // The whole path on a real grid, refinement and all, with a horizon the
+    // finder has located: the density threshold, the horizon interior, the two
+    // criteria, the sum over ranks.
+    //
+    // The matter is laid out so that every cell has a known fate:
+    //
+    //   x > 4            below the density threshold: counted nowhere
+    //   z > 0, r > 2.5   on outgoing geodesics of energy 1.2: unbound either way
+    //   everything else  at rest in the grid, so u_t = -alpha: bound on a
+    //                    geodesic; and of that,
+    //     y > 0          hot, h = 3: unbound by Bernoulli (h alpha > 1 here)
+    //     y < 0          cold: bound either way
+    //
+    // The conserved density is set to the same value everywhere, so each mass
+    // is that value times a volume of cells, which is summed independently
+    // below from the same layout and from the surface's own spectral radius
+    // rather than the table the kernel interpolates.
+    //
+    // The conserved momentum density is set to a rotation about the z axis on
+    // top of a uniform drift, so the angular momentum of each class has all
+    // three components and is summed the same way.
+    //
+    // The Bernoulli threshold is the enthalpy of cold, dilute matter of the
+    // cell's electron fraction. First it is 1 everywhere, as for an ideal gas;
+    // then it is taken from a table in Y_e, with the electron fraction set to
+    //
+    //   x < 0   Y_e = 0.2, between two nodes of the table: h_inf = 2
+    //   x > 0   Y_e = 0.4, on a node:                      h_inf = 4
+    //
+    // so that only the hot matter in x < 0 (h = 3 at rest, 3.6 in the outflow)
+    // remains unbound; the cold outflow, which a geodesic lets go, does not.
+    auto& mgr = horizon_manager::get();
+    int const i_ah = mgr.index_of("AH");
+    REQUIRE(mgr.find_now(i_ah).found);
+    auto const& surface = mgr.get(i_ah).surface;
+
+    double const D0 = 2.0, rho_threshold = 1e-12, E = 1.2;
+
+    grid_fields_t fields;
+    auto& dx  = grace::variable_list::get().getspacings();
+    auto h_dx = Kokkos::create_mirror_view(dx);
+    Kokkos::deep_copy(h_dx, dx);
+
+    long nx, ny, nz;
+    std::tie(nx, ny, nz) = grace::amr::get_quadrant_extents();
+    std::size_t const nq = grace::amr::get_local_num_quadrants();
+    int const ngz = grace::amr::get_n_ghosts();
+
+    auto& coord_system = grace::coordinate_system::get();
+    kerr_schild_hole_t const bh = make_kerr_schild_hole(1.0, {0.0, 0.0, 0.0});
+
+    enum { BOUND_GEO = 0, UNBOUND_GEO, BOUND_BERN, UNBOUND_BERN, IN_HORIZON, ABOVE_THRESHOLD, TOTAL, N_SUMS };
+    // mass, J_x, J_y, J_z of each class; and the sum of |dJ| as a scale.
+    double expected_loc[N_SUMS][4] = {};
+    double j_scale_loc = 0.0;
+    double const drift[3] = {0.3, -0.2, 0.5}, omega = 0.7;
+    // Bernoulli-bound and -unbound mass with the threshold that depends on Y_e.
+    double expected_ye_loc[2] = {0.0, 0.0};
+
+    for (std::size_t q = 0; q < nq; ++q)
+    for (std::size_t k = ngz; k < static_cast<std::size_t>(nz + ngz); ++k)
+    for (std::size_t j = ngz; j < static_cast<std::size_t>(ny + ngz); ++j)
+    for (std::size_t i = ngz; i < static_cast<std::size_t>(nx + ngz); ++i) {
+        auto const xyz = coord_system.get_physical_coordinates({i, j, k}, q, true);
+        double const x[3] = { xyz[0], xyz[1], xyz[2] };
+        double const r = std::sqrt(x[0]*x[0] + x[1]*x[1] + x[2]*x[2]);
+
+        bool const tenuous = x[0] > 4.0;
+        bool const hot     = x[1] > 0.0;
+        bool const outflow = x[2] > 0.0 && r > 2.5;
+
+        std::array<double,3> z{0.0, 0.0, 0.0};
+        if (outflow) z = radial_geodesic(bh, {x[0], x[1], x[2]}, E, +1.0).z;
+
+        fields.aux(i, j, k, RHO_,   q) = tenuous ? 1e-15 : 1e-3;
+        fields.aux(i, j, k, EPS_,   q) = hot ? 2.0 : 0.0;
+        fields.aux(i, j, k, PRESS_, q) = 0.0;
+        fields.aux(i, j, k, YE_,    q) = x[0] < 0.0 ? 0.2 : 0.4;
+        fields.aux(i, j, k, ZVECX_, q) = z[0];
+        fields.aux(i, j, k, ZVECY_, q) = z[1];
+        fields.aux(i, j, k, ZVECZ_, q) = z[2];
+        fields.state(i, j, k, DENS_, q) = D0;
+
+        double const S[3] = { drift[0] - omega * x[1], drift[1] + omega * x[0], drift[2] };
+        fields.state(i, j, k, SX_, q) = S[0];
+        fields.state(i, j, k, SY_, q) = S[1];
+        fields.state(i, j, k, SZ_, q) = S[2];
+
+        double const dV = h_dx(0, q) * h_dx(1, q) * h_dx(2, q);
+        double const d[4] = { D0 * dV,
+                              (x[1] * S[2] - x[2] * S[1]) * dV,
+                              (x[2] * S[0] - x[0] * S[2]) * dV,
+                              (x[0] * S[1] - x[1] * S[0]) * dV };
+        auto add = [&](int c) { for (int n = 0; n < 4; ++n) expected_loc[c][n] += d[n]; };
+        j_scale_loc += std::fabs(d[1]) + std::fabs(d[2]) + std::fabs(d[3]);
+
+        add(TOTAL);
+        if (tenuous) continue;
+        add(ABOVE_THRESHOLD);
+
+        if (point_is_inside(surface, {x[0], x[1], x[2]})) {
+            add(IN_HORIZON);
+            continue;
+        }
+        add(outflow        ? UNBOUND_GEO  : BOUND_GEO );
+        add(outflow || hot ? UNBOUND_BERN : BOUND_BERN);
+        expected_ye_loc[(hot && x[0] < 0.0) ? 1 : 0] += d[0];
+    }
+    fields.upload();
+
+    double expected_all[N_SUMS][4], j_scale = 0.0;
+    parallel::mpi_allreduce(&expected_loc[0][0], &expected_all[0][0], 4 * static_cast<int>(N_SUMS), sc_MPI_SUM);
+    parallel::mpi_allreduce(&j_scale_loc, &j_scale, 1, sc_MPI_SUM);
+    double expected[N_SUMS];
+    for (int c = 0; c < N_SUMS; ++c) expected[c] = expected_all[c][0];
+
+    double expected_ye[2];
+    parallel::mpi_allreduce(expected_ye_loc, expected_ye, 2, sc_MPI_SUM);
+
+    // h_inf = 1 whatever the composition, which is also what the equation of
+    // state of this test has.
+    enthalpy_at_infinity_device_t const h_one{};
+    REQUIRE(grace::eos::get().enthalpy_at_infinity(0.2) == 1.0);
+    REQUIRE(on_device(grace::eos::get().enthalpy_at_infinity())(0.4) == 1.0);
+
+    auto const all     = integrate_matter(rho_threshold, h_one, interiors_of_found_horizons());
+    auto const no_hole = integrate_matter(rho_threshold, h_one, make_horizon_interiors({})).mass;
+    auto const& m      = all.mass;
+
+    // h_inf on the nodes Y_e = 0.1, 0.4, 0.7.
+    enthalpy_at_infinity_t table;
+    table.h       = {1.0, 4.0, 7.0};
+    table.yp0     = 0.1;
+    table.inv_dyp = 1.0 / 0.3;
+    auto const with_ye = integrate_matter(rho_threshold, on_device(table),
+                                          interiors_of_found_horizons()).mass;
+
+    INFO("bound_geo "    << m.bound_geo    << " (expected " << expected[BOUND_GEO]    << ")");
+    INFO("unbound_geo "  << m.unbound_geo  << " (expected " << expected[UNBOUND_GEO]  << ")");
+    INFO("bound_bern "   << m.bound_bern   << " (expected " << expected[BOUND_BERN]   << ")");
+    INFO("unbound_bern " << m.unbound_bern << " (expected " << expected[UNBOUND_BERN] << ")");
+    INFO("in_horizon "   << m.in_horizon   << " (expected " << expected[IN_HORIZON]   << ")");
+
+    // Every class is populated, so none of the comparisons is 0 == 0.
+    for (double v : { expected[BOUND_GEO], expected[UNBOUND_GEO], expected[BOUND_BERN],
+                      expected[UNBOUND_BERN], expected[IN_HORIZON] })
+        REQUIRE(v > 0.0);
+
+    // The table the kernel interpolates and the spectral radius used above can
+    // disagree about a cell whose centre is within ~1e-5 of the surface, so
+    // the horizon-dependent sums are compared to a part in a thousand; a
+    // misplaced or missing interior would be off by far more.
+    REQUIRE_THAT(m.in_horizon,   Catch::Matchers::WithinRel(expected[IN_HORIZON],   1e-3));
+    REQUIRE_THAT(m.bound_geo,    Catch::Matchers::WithinRel(expected[BOUND_GEO],    1e-3));
+    REQUIRE_THAT(m.bound_bern,   Catch::Matchers::WithinRel(expected[BOUND_BERN],   1e-3));
+    REQUIRE_THAT(m.unbound_bern, Catch::Matchers::WithinRel(expected[UNBOUND_BERN], 1e-3));
+    // The outflow starts at r = 2.5, clear of the horizon: exact.
+    REQUIRE_THAT(m.unbound_geo,  Catch::Matchers::WithinRel(expected[UNBOUND_GEO],  1e-12));
+
+    // The two totals that come out of the same sweep: the mass above the
+    // threshold, and all of it -- the tenuous quarter of the grid included.
+    REQUIRE_THAT(m.above_threshold, Catch::Matchers::WithinRel(expected[ABOVE_THRESHOLD], 1e-12));
+    REQUIRE_THAT(m.total, Catch::Matchers::WithinRel(expected[TOTAL], 1e-12));
+    REQUIRE_THAT(expected[TOTAL], Catch::Matchers::WithinRel(expected[ABOVE_THRESHOLD] * 4.0 / 3.0, 1e-12));
+
+    // Nothing above the threshold is lost or counted twice, by either criterion.
+    REQUIRE_THAT(m.bound_geo  + m.unbound_geo  + m.in_horizon,
+                 Catch::Matchers::WithinRel(expected[ABOVE_THRESHOLD], 1e-12));
+    REQUIRE_THAT(m.bound_bern + m.unbound_bern + m.in_horizon,
+                 Catch::Matchers::WithinRel(expected[ABOVE_THRESHOLD], 1e-12));
+
+    // The interior is the horizon's: a sphere of radius 2M, as well as this
+    // grid resolves it.
+    REQUIRE_THAT(m.in_horizon, Catch::Matchers::WithinRel(D0 * 4.0 / 3.0 * M_PI * 8.0, 0.15));
+
+    // The angular momentum of each class, all three components. The classes
+    // whose boundary is the horizon may differ by a cell there, as above;
+    // the others are exact.
+    struct j_case_t { char const* name; std::array<double,3> const* J; int c; bool at_horizon; };
+    for (auto const& jc : { j_case_t{"bound_geo",       &all.J.bound_geo,       BOUND_GEO,       true},
+                            j_case_t{"unbound_geo",     &all.J.unbound_geo,     UNBOUND_GEO,     false},
+                            j_case_t{"bound_bern",      &all.J.bound_bern,      BOUND_BERN,      true},
+                            j_case_t{"unbound_bern",    &all.J.unbound_bern,    UNBOUND_BERN,    true},
+                            j_case_t{"in_horizon",      &all.J.in_horizon,      IN_HORIZON,      true},
+                            j_case_t{"above_threshold", &all.J.above_threshold, ABOVE_THRESHOLD, false},
+                            j_case_t{"total",           &all.J.total,           TOTAL,           false} }) {
+        for (int a = 0; a < 3; ++a) {
+            INFO("J of " << jc.name << ", component " << a << ": " << (*jc.J)[a]
+                 << " (expected " << expected_all[jc.c][1 + a] << ")");
+            REQUIRE_THAT((*jc.J)[a], Catch::Matchers::WithinAbs(
+                expected_all[jc.c][1 + a], jc.at_horizon ? 0.05 : 1e-11 * j_scale));
+        }
+    }
+    // The rotation shows up about z, and only there for the matter as a whole:
+    // J_z = omega * integral of (x^2 + y^2), which nothing cancels. The drift
+    // contributes through the part of the grid that is cut off at x = 4.
+    REQUIRE(all.J.total[2] > 0.1 * j_scale);
+    REQUIRE(std::fabs(all.J.in_horizon[2]) > 1.0);
+
+    // The threshold that depends on the composition: the geodesic split and
+    // the totals do not notice it, the Bernoulli split does.
+    INFO("with h_inf(Y_e): bound_bern " << with_ye.bound_bern << " (expected " << expected_ye[0]
+         << "), unbound_bern " << with_ye.unbound_bern << " (expected " << expected_ye[1] << ")");
+    REQUIRE(with_ye.bound_geo   == m.bound_geo);
+    REQUIRE(with_ye.unbound_geo == m.unbound_geo);
+    REQUIRE(with_ye.in_horizon  == m.in_horizon);
+    REQUIRE(expected_ye[1] > 0.0);
+    REQUIRE(expected_ye[1] < 0.6 * expected[UNBOUND_BERN]);
+    REQUIRE_THAT(with_ye.unbound_bern, Catch::Matchers::WithinRel(expected_ye[1], 1e-3));
+    REQUIRE_THAT(with_ye.bound_bern,   Catch::Matchers::WithinRel(expected_ye[0], 1e-3));
+    REQUIRE_THAT(with_ye.bound_bern + with_ye.unbound_bern + with_ye.in_horizon,
+                 Catch::Matchers::WithinRel(expected[ABOVE_THRESHOLD], 1e-12));
+    // Matter a geodesic lets go but the Bernoulli test now keeps: the cold outflow.
+    REQUIRE(with_ye.unbound_bern < m.unbound_geo);
+
+    // With no horizon to leave out, what was inside it is classified like the
+    // rest -- here as bound, being at rest -- and nothing is reported inside.
+    REQUIRE(no_hole.in_horizon == 0.0);
+    REQUIRE_THAT(no_hole.bound_geo + no_hole.unbound_geo,
+                 Catch::Matchers::WithinRel(expected[ABOVE_THRESHOLD], 1e-12));
+    REQUIRE_THAT(no_hole.unbound_geo, Catch::Matchers::WithinRel(expected[UNBOUND_GEO], 1e-12));
+}
+
+//---------------------------------------------------------------------------
+// The coordinate-sphere diagnostics (bh_diagnostics), end to end.
+//---------------------------------------------------------------------------
+
+TEST_CASE("bh_diagnostics recovers the rates of dust falling into the hole",
+          "[horizon_manager][bh_diagnostics]") {
+    // The pointwise algebra is checked against this same exact flow in
+    // test_horizon_fluxes.cpp. This is the rest of the path: the fields are
+    // put on the grid, interpolated onto a real detector, and handed to
+    // bh_diagnostics the way the output routine does it.
+    //
+    // Dust falling radially from rest at infinity into the Schwarzschild hole
+    // of this grid, in the grid's Kerr-Schild coordinates, with a monopole
+    // field: through any sphere about the hole
+    //     Mdot = 1,  Edot = -1,  Ldot = 0,  Phi = 2 pi C.
+    // The detector sits at 1.5 horizon radii, where the lapse is 0.77, the
+    // Lorentz factor 1.06 and the shift 0.4: a four-velocity built without the
+    // Lorentz factor is off by 4% there, and a comoving field mis-scaled by the
+    // lapse changes Phi by a quarter.
+    auto& mgr = horizon_manager::get();
+    REQUIRE(mgr.find_now(mgr.index_of("AH")).found);
+
+    auto& spheres = spherical_surface_manager::get();
+    auto const idx = spheres.get_index("tracker");
+    REQUIRE(idx >= 0);
+    spheres.update(false);
+    auto const& det = spheres.get(static_cast<size_t>(idx));
+
+    double const mdot = 1.0, C = 0.3;
+
+    grid_fields_t fields;
+
+    long nx, ny, nz;
+    std::tie(nx, ny, nz) = grace::amr::get_quadrant_extents();
+    std::size_t const nq = grace::amr::get_local_num_quadrants();
+    int const ngz = grace::amr::get_n_ghosts();
+
+    auto& coord_system = grace::coordinate_system::get();
+    kerr_schild_hole_t const bh = make_kerr_schild_hole(1.0, {0.0, 0.0, 0.0});
+
+    // Ghost zones included: the interpolation stencil reaches into them.
+    for (std::size_t q = 0; q < nq; ++q)
+    for (std::size_t k = 0; k < static_cast<std::size_t>(nz + 2 * ngz); ++k)
+    for (std::size_t j = 0; j < static_cast<std::size_t>(ny + 2 * ngz); ++j)
+    for (std::size_t i = 0; i < static_cast<std::size_t>(nx + 2 * ngz); ++i) {
+        auto const xyz = coord_system.get_physical_coordinates({i, j, k}, q, true);
+        auto const prims = dust_infall_at(bh, {xyz[0], xyz[1], xyz[2]}, mdot, C).prims;
+
+        fields.aux(i, j, k, RHO_,   q) = prims.rho;
+        fields.aux(i, j, k, EPS_,   q) = prims.eps;
+        fields.aux(i, j, k, PRESS_, q) = prims.press;
+        fields.aux(i, j, k, ZVECX_, q) = prims.z[0];
+        fields.aux(i, j, k, ZVECY_, q) = prims.z[1];
+        fields.aux(i, j, k, ZVECZ_, q) = prims.z[2];
+        fields.aux(i, j, k, BX_,    q) = prims.B[0];
+        fields.aux(i, j, k, BY_,    q) = prims.B[1];
+        fields.aux(i, j, k, BZ_,    q) = prims.B[2];
+    }
+    fields.upload();
+
+    // The index lists are the diagnostic's own.
+    struct probe_t : bh_diagnostics {
+        using bh_diagnostics::var_interp_idx;
+        using bh_diagnostics::aux_interp_idx;
+    } diag;
+
+    Kokkos::View<double**, grace::default_space> ivals("interp_vars", 0, 0);
+    Kokkos::View<double**, grace::default_space> ivals_aux("interp_aux", 0, 0);
+    interpolate_on_sphere(det, diag.var_interp_idx, diag.aux_interp_idx, ivals, ivals_aux);
+    auto const local = diag.compute_local_fluxes(ivals, ivals_aux, det);
+
+    std::array<double, bh_diagnostics::n_fluxes> flux{};
+    parallel::mpi_allreduce(local.data(), flux.data(),
+                            static_cast<int>(bh_diagnostics::n_fluxes), sc_MPI_SUM);
+
+    INFO("detector radius " << det.radius << ": Mdot " << flux[bh_diagnostics::MDOT]
+         << ", Edot " << flux[bh_diagnostics::EDOT] << ", Ldot " << flux[bh_diagnostics::LDOT]
+         << ", Phi " << flux[bh_diagnostics::PHI] << " (exact " << 2.0 * M_PI * C << ")");
+
+    // What is left is the interpolation of fields that vary as r^-3/2 and r^-2
+    // from a grid of spacing 0.125 to 0.5 onto a sphere of radius 3: about
+    // 1e-5 here. The upstream algebra gave 0.963, -0.943 and 0.77 x 2 pi C.
+    REQUIRE_THAT(flux[bh_diagnostics::MDOT], Catch::Matchers::WithinRel( mdot, 1e-3));
+    REQUIRE_THAT(flux[bh_diagnostics::EDOT], Catch::Matchers::WithinRel(-mdot, 1e-3));
+    REQUIRE_THAT(flux[bh_diagnostics::PHI],  Catch::Matchers::WithinRel(2.0 * M_PI * C, 1e-3));
+    REQUIRE_THAT(flux[bh_diagnostics::LDOT], Catch::Matchers::WithinAbs(0.0, 1e-8));
+}
+
+TEST_CASE("outflows splits the mass flux through a sphere into bound and unbound",
+          "[horizon_manager][outflows]") {
+    // The outflow diagnostic end to end, as bh_diagnostics above: fields on
+    // the grid, interpolated onto a detector, handed to the diagnostic.
+    //
+    // Dust on outgoing radial geodesics of energy E in the Schwarzschild hole
+    // of this grid carries the same rest mass through every sphere, Mdot. What
+    // of it is unbound depends on E and on how hot it is:
+    //
+    //   E = 1.2, cold           unbound either way
+    //   E = 0.9, cold           bound either way (it turns around at r = 10.5)
+    //   E = 0.9, h = 1.5        bound on a geodesic, unbound by Bernoulli
+    //
+    // The Bernoulli threshold is the equation of state's h_inf at the
+    // electron fraction interpolated to the detector, which is 1 for the
+    // equation of state of this test at any composition.
+    auto& mgr = horizon_manager::get();
+    REQUIRE(mgr.find_now(mgr.index_of("AH")).found);
+
+    auto& spheres = spherical_surface_manager::get();
+    auto const idx = spheres.get_index("tracker");
+    REQUIRE(idx >= 0);
+    spheres.update(false);
+    auto const& det = spheres.get(static_cast<size_t>(idx));
+
+    REQUIRE(grace::eos::get().enthalpy_at_infinity(0.3) == 1.0);
+
+    long nx, ny, nz;
+    std::tie(nx, ny, nz) = grace::amr::get_quadrant_extents();
+    std::size_t const nq = grace::amr::get_local_num_quadrants();
+    int const ngz = grace::amr::get_n_ghosts();
+
+    auto& coord_system = grace::coordinate_system::get();
+    kerr_schild_hole_t const bh = make_kerr_schild_hole(1.0, {0.0, 0.0, 0.0});
+    double const mdot = 1.0;
+
+    struct probe_t : outflows {
+        using outflows::var_interp_idx;
+        using outflows::aux_interp_idx;
+    } diag;
+    // The electron fraction is among what the diagnostic asks for.
+    REQUIRE(diag.aux_interp_idx.size() == static_cast<size_t>(outflows::NUM_AUX));
+    REQUIRE(diag.aux_interp_idx[outflows::YEL] == YE_);
+
+    auto const fluxes_of = [&](double E, double eps) {
+        grid_fields_t fields;
+        // Ghost zones included: the interpolation stencil reaches into them.
+        for (std::size_t q = 0; q < nq; ++q)
+        for (std::size_t k = 0; k < static_cast<std::size_t>(nz + 2 * ngz); ++k)
+        for (std::size_t j = 0; j < static_cast<std::size_t>(ny + 2 * ngz); ++j)
+        for (std::size_t i = 0; i < static_cast<std::size_t>(nx + 2 * ngz); ++i) {
+            auto const xyz = coord_system.get_physical_coordinates({i, j, k}, q, true);
+            double const r = std::sqrt(xyz[0]*xyz[0] + xyz[1]*xyz[1] + xyz[2]*xyz[2]);
+            fields.aux(i, j, k, EPS_,   q) = eps;
+            fields.aux(i, j, k, PRESS_, q) = 0.0;
+            fields.aux(i, j, k, YE_,    q) = 0.3;
+            // An outgoing geodesic does not exist at the horizon, and one
+            // with E < 1 not beyond its turning point: the flow is set up in
+            // the shell around the detector, far more than a stencil wide.
+            if (r < 2.2 || r > 9.0) {
+                fields.aux(i, j, k, RHO_,   q) = 1e-20;
+                fields.aux(i, j, k, ZVECX_, q) = 0.0;
+                fields.aux(i, j, k, ZVECY_, q) = 0.0;
+                fields.aux(i, j, k, ZVECZ_, q) = 0.0;
+                continue;
+            }
+            auto const p = radial_geodesic(bh, {xyz[0], xyz[1], xyz[2]}, E, +1.0);
+
+            // rho u^r r^2 = Mdot / 4 pi, and sqrt(-g) = 1 in these coordinates.
+            fields.aux(i, j, k, RHO_,   q) = mdot / (4.0 * M_PI * p.r * p.r * p.ur);
+            fields.aux(i, j, k, ZVECX_, q) = p.z[0];
+            fields.aux(i, j, k, ZVECY_, q) = p.z[1];
+            fields.aux(i, j, k, ZVECZ_, q) = p.z[2];
+        }
+        fields.upload();
+
+        Kokkos::View<double**, grace::default_space> ivals("interp_vars", 0, 0);
+        Kokkos::View<double**, grace::default_space> ivals_aux("interp_aux", 0, 0);
+        interpolate_on_sphere(det, diag.var_interp_idx, diag.aux_interp_idx, ivals, ivals_aux);
+        auto const local = diag.compute_local_fluxes(ivals, ivals_aux, det);
+
+        std::array<double, outflows::n_fluxes> flux{};
+        parallel::mpi_allreduce(local.data(), flux.data(),
+                                static_cast<int>(outflows::n_fluxes), sc_MPI_SUM);
+        return flux;
+    };
+
+    struct case_t { double E, eps; bool geo, bern; };
+    for (auto const& c : { case_t{1.2, 0.0, true,  true },
+                           case_t{0.9, 0.0, false, false},
+                           case_t{0.9, 0.5, false, true } }) {
+        auto const flux = fluxes_of(c.E, c.eps);
+        INFO("E " << c.E << ", eps " << c.eps << ": geo " << flux[outflows::GEO_UNBOUND]
+             << ", bern " << flux[outflows::BERN_UNBOUND] << ", total " << flux[outflows::TOT]);
+
+        REQUIRE_THAT(flux[outflows::TOT], Catch::Matchers::WithinRel(mdot, 1e-3));
+        if (c.geo)  REQUIRE_THAT(flux[outflows::GEO_UNBOUND],  Catch::Matchers::WithinRel(mdot, 1e-3));
+        else        REQUIRE(flux[outflows::GEO_UNBOUND] == 0.0);
+        if (c.bern) REQUIRE_THAT(flux[outflows::BERN_UNBOUND], Catch::Matchers::WithinRel(mdot, 1e-3));
+        else        REQUIRE(flux[outflows::BERN_UNBOUND] == 0.0);
+    }
+}
+
+TEST_CASE("Angular momentum is a pseudovector under the grid's mirror planes",
+          "[bound_mass]") {
+    // What takes an integral over the active part of the grid to the whole
+    // domain. A run with the usual equatorial symmetry keeps J_z, doubled, and
+    // has no J_x or J_y.
+    bool const none[3]       = {false, false, false};
+    bool const equatorial[3] = {false, false, true};
+    bool const x_mirror[3]   = {true,  false, false};
+    bool const octant[3]     = {true,  true,  true};
+
+    for (int a = 0; a < 3; ++a) REQUIRE(angular_momentum_symmetry_multiplier(a, none) == 1.0);
+
+    REQUIRE(angular_momentum_symmetry_multiplier(0, equatorial) == 0.0);
+    REQUIRE(angular_momentum_symmetry_multiplier(1, equatorial) == 0.0);
+    REQUIRE(angular_momentum_symmetry_multiplier(2, equatorial) == 2.0);
+
+    REQUIRE(angular_momentum_symmetry_multiplier(0, x_mirror) == 2.0);
+    REQUIRE(angular_momentum_symmetry_multiplier(1, x_mirror) == 0.0);
+    REQUIRE(angular_momentum_symmetry_multiplier(2, x_mirror) == 0.0);
+
+    // Three mirror planes leave no angular momentum at all.
+    for (int a = 0; a < 3; ++a) REQUIRE(angular_momentum_symmetry_multiplier(a, octant) == 0.0);
 }
