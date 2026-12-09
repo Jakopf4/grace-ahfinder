@@ -297,7 +297,8 @@ inline akv_result_t approximate_killing_vector(
     auto const& b  = surface.basis();
     int const   np = b.n_points();
     int const   nc = b.n_coeffs();
-    if (static_cast<int>(sg.size()) != np) return out;
+    if (static_cast<int>(sg.size()) != np ||
+        static_cast<int>(geom.size()) != np) return out;
 
     //-----------------------------------------------------------------------
     // Per-point surface quantities.
@@ -329,51 +330,96 @@ inline akv_result_t approximate_killing_vector(
     //
     //     Delta_q Y = q^AB ( d_A d_B Y  -  Gamma^C_AB d_C Y )
     //
-    // The contracted Christoffels are built from the *lower-index* 2-metric.
-    // That matters: q_AB is smooth and band-limited (q_pp ~ sin^2 theta), so
-    // projecting it onto the harmonic basis to differentiate is well posed,
-    // whereas the inverse components carry 1/sin^2 theta and the combination
-    // sqrt(q) q^pp is 1/sin(theta) -- singular at the poles, hopeless to
-    // represent in a finite basis, and enough to contaminate the eigenvector
-    // and drive the (necessarily non-negative) shear functional negative.
-    // The inverse metric still appears, but only evaluated at collocation
-    // points, which Gauss-Legendre keeps off the axis.
+    // The Christoffels need d_C q_AB, and that derivative is taken in closed
+    // form from the embedding. With e^i_A = d_A x^i the tangents of the
+    // surface x^i = c^i + h n^i,
+    //
+    //     q_AB     = gamma_ij e^i_A e^j_B
+    //     d_C q_AB = d_k gamma_ij e^k_C e^i_A e^j_B
+    //              + gamma_ij ( d_C e^i_A e^j_B + e^i_A d_C e^j_B ),
+    //
+    // where d_C e^i_A involves the shape only through h and its first two
+    // angular derivatives, all of them spectral.
+    //
+    // Projecting the components q_AB onto the harmonic basis and
+    // differentiating the expansion, which is what this used to do, is
+    // accurate only by accident. The components of a tensor in the (theta,
+    // phi) frame are not functions on the sphere: at a pole q_thth tends to
+    // q_xx cos^2 phi + 2 q_xy sin phi cos phi + q_yy sin^2 phi, a different
+    // value in every direction unless the metric there is isotropic. It is for
+    // a surface that is axisymmetric about the polar axis and for no other, so
+    // a horizon spinning about z converged spectrally while one tilted by
+    // 37 degrees was stuck at 2e-4 in J whatever the resolution.
+    //
+    // The inverse metric still carries 1/sin^2 theta, but it is only ever
+    // evaluated at collocation points, which Gauss-Legendre keeps off the axis.
     //-----------------------------------------------------------------------
-    std::vector<double> Qtt(np), Qtp(np), Qpp(np);
-    for (int p = 0; p < np; ++p) {
-        Qtt[p] = sg[p].q[0];
-        Qtp[p] = sg[p].q[1];
-        Qpp[p] = sg[p].q[2];
-    }
-    std::vector<double> dQtt_t, dQtt_p, dQtp_t, dQtp_p, dQpp_t, dQpp_p;
-    detail::angular_derivatives(surface, Qtt, dQtt_t, dQtt_p);
-    detail::angular_derivatives(surface, Qtp, dQtp_t, dQtp_p);
-    detail::angular_derivatives(surface, Qpp, dQpp_t, dQpp_p);
+    auto const shape = surface.evaluate();
 
     // Gt = q^AB Gamma^theta_AB ,  Gp = q^AB Gamma^phi_AB
     std::vector<double> Gt(np), Gp(np);
-    for (int p = 0; p < np; ++p) {
-        // dq[A][B][C] = d_A q_BC
-        double dq[2][2][2];
-        dq[0][0][0] = dQtt_t[p]; dq[0][0][1] = dQtp_t[p]; dq[0][1][1] = dQpp_t[p];
-        dq[1][0][0] = dQtt_p[p]; dq[1][0][1] = dQtp_p[p]; dq[1][1][1] = dQpp_p[p];
-        dq[0][1][0] = dq[0][0][1];
-        dq[1][1][0] = dq[1][0][1];
+    for (int it = 0; it < b.n_theta(); ++it) {
+        double const st = b.sin_theta(it), ct = b.cos_theta(it);
+        for (int ip = 0; ip < b.n_phi(); ++ip) {
+            int const p = b.point_index(it, ip);
+            double const cp = std::cos(b.phi(ip)), sp = std::sin(b.phi(ip));
 
-        double const qu[2][2] = {{qtt[p], qtp[p]}, {qtp[p], qpp[p]}};
+            // Unit radial vector and its angular derivatives.
+            double const n  [3] = {  st*cp,  st*sp,  ct };
+            double const nt [3] = {  ct*cp,  ct*sp, -st };
+            double const nph[3] = { -st*sp,  st*cp, 0.0 };
+            double const ntp[3] = { -ct*sp,  ct*cp, 0.0 };
+            double const npp[3] = { -st*cp, -st*sp, 0.0 };
 
-        double G[2] = {0.0, 0.0};
-        for (int C = 0; C < 2; ++C)
-            for (int A = 0; A < 2; ++A)
-                for (int Bx = 0; Bx < 2; ++Bx) {
-                    double gamma = 0.0;
-                    for (int D = 0; D < 2; ++D)
-                        gamma += qu[C][D] * ( dq[A][D][Bx] + dq[Bx][D][A]
-                                            - dq[D][A][Bx] );
-                    G[C] += qu[A][Bx] * 0.5 * gamma;
-                }
-        Gt[p] = G[0];
-        Gp[p] = G[1];
+            double const h   = shape.h[p];
+            double const ht  = shape.dth[p],   hp  = shape.dph[p];
+            double const htt = shape.dthth[p], htp = shape.dthph[p], hpp = shape.dphph[p];
+
+            // e[A][i] = d_A x^i and de[C][A][i] = d_C d_A x^i.
+            double e[2][3], de[2][2][3];
+            for (int i = 0; i < 3; ++i) {
+                e[0][i] = ht * n[i] + h * nt[i];
+                e[1][i] = hp * n[i] + h * nph[i];
+                de[0][0][i] = htt * n[i] + 2.0 * ht * nt[i] - h * n[i];
+                de[0][1][i] = htp * n[i] + ht * nph[i] + hp * nt[i] + h * ntp[i];
+                de[1][0][i] = de[0][1][i];
+                de[1][1][i] = hpp * n[i] + 2.0 * hp * nph[i] + h * npp[i];
+            }
+
+            // dq[C][A][B] = d_C q_AB
+            double dq[2][2][2];
+            for (int C = 0; C < 2; ++C)
+                for (int A = 0; A < 2; ++A)
+                    for (int Bx = A; Bx < 2; ++Bx) {
+                        double acc = 0.0;
+                        for (int i = 0; i < 3; ++i)
+                            for (int j = 0; j < 3; ++j) {
+                                double dgam = 0.0;
+                                for (int k = 0; k < 3; ++k)
+                                    dgam += geom[p].dg[k][adm_sym(i,j)] * e[C][k];
+                                acc += dgam * e[A][i] * e[Bx][j]
+                                     + geom[p].g[adm_sym(i,j)]
+                                       * ( de[C][A][i] * e[Bx][j] + e[A][i] * de[C][Bx][j] );
+                            }
+                        dq[C][A][Bx] = acc;
+                        dq[C][Bx][A] = acc;
+                    }
+
+            double const qu[2][2] = {{qtt[p], qtp[p]}, {qtp[p], qpp[p]}};
+
+            double G[2] = {0.0, 0.0};
+            for (int C = 0; C < 2; ++C)
+                for (int A = 0; A < 2; ++A)
+                    for (int Bx = 0; Bx < 2; ++Bx) {
+                        double gamma = 0.0;
+                        for (int D = 0; D < 2; ++D)
+                            gamma += qu[C][D] * ( dq[A][D][Bx] + dq[Bx][D][A]
+                                                - dq[D][A][Bx] );
+                        G[C] += qu[A][Bx] * 0.5 * gamma;
+                    }
+            Gt[p] = G[0];
+            Gp[p] = G[1];
+        }
     }
 
     double const* Ym   = b.Y_matrix();
