@@ -1023,8 +1023,10 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
     // rather than the table the kernel interpolates.
     //
     // The conserved momentum density is set to a rotation about the z axis on
-    // top of a uniform drift, so the angular momentum of each class has all
-    // three components and is summed the same way.
+    // top of a uniform drift, so the linear and the angular momentum of each
+    // class have all three components and are summed the same way. So is the
+    // angular momentum about a point that is not the origin, which the code
+    // gets from the other two.
     //
     // The Bernoulli threshold is the enthalpy of cold, dilute matter of the
     // cell's electron fraction. First it is 1 everywhere, as for an ideal gas;
@@ -1056,10 +1058,13 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
     kerr_schild_hole_t const bh = make_kerr_schild_hole(1.0, {0.0, 0.0, 0.0});
 
     enum { BOUND_GEO = 0, UNBOUND_GEO, BOUND_BERN, UNBOUND_BERN, IN_HORIZON, ABOVE_THRESHOLD, TOTAL, N_SUMS };
-    // mass, J_x, J_y, J_z of each class; and the sum of |dJ| as a scale.
-    double expected_loc[N_SUMS][4] = {};
-    double j_scale_loc = 0.0;
+    // mass, J, P and J about `centre` of each class; and the sums of |dJ| and
+    // |dP| as scales.
+    enum { N_EXPECTED = 10 };
+    double expected_loc[N_SUMS][N_EXPECTED] = {};
+    double scale_loc[2] = {0.0, 0.0};
     double const drift[3] = {0.3, -0.2, 0.5}, omega = 0.7;
+    std::array<double,3> const centre{1.5, -0.7, 0.4};
     // Bernoulli-bound and -unbound mass with the threshold that depends on Y_e.
     double expected_ye_loc[2] = {0.0, 0.0};
 
@@ -1093,12 +1098,18 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
         fields.state(i, j, k, SZ_, q) = S[2];
 
         double const dV = h_dx(0, q) * h_dx(1, q) * h_dx(2, q);
-        double const d[4] = { D0 * dV,
-                              (x[1] * S[2] - x[2] * S[1]) * dV,
-                              (x[2] * S[0] - x[0] * S[2]) * dV,
-                              (x[0] * S[1] - x[1] * S[0]) * dV };
-        auto add = [&](int c) { for (int n = 0; n < 4; ++n) expected_loc[c][n] += d[n]; };
-        j_scale_loc += std::fabs(d[1]) + std::fabs(d[2]) + std::fabs(d[3]);
+        double const y[3] = { x[0] - centre[0], x[1] - centre[1], x[2] - centre[2] };
+        double const d[N_EXPECTED] = { D0 * dV,
+                                       (x[1] * S[2] - x[2] * S[1]) * dV,
+                                       (x[2] * S[0] - x[0] * S[2]) * dV,
+                                       (x[0] * S[1] - x[1] * S[0]) * dV,
+                                       S[0] * dV, S[1] * dV, S[2] * dV,
+                                       (y[1] * S[2] - y[2] * S[1]) * dV,
+                                       (y[2] * S[0] - y[0] * S[2]) * dV,
+                                       (y[0] * S[1] - y[1] * S[0]) * dV };
+        auto add = [&](int c) { for (int n = 0; n < N_EXPECTED; ++n) expected_loc[c][n] += d[n]; };
+        scale_loc[0] += std::fabs(d[1]) + std::fabs(d[2]) + std::fabs(d[3]);
+        scale_loc[1] += std::fabs(d[4]) + std::fabs(d[5]) + std::fabs(d[6]);
 
         add(TOTAL);
         if (tenuous) continue;
@@ -1114,9 +1125,11 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
     }
     fields.upload();
 
-    double expected_all[N_SUMS][4], j_scale = 0.0;
-    parallel::mpi_allreduce(&expected_loc[0][0], &expected_all[0][0], 4 * static_cast<int>(N_SUMS), sc_MPI_SUM);
-    parallel::mpi_allreduce(&j_scale_loc, &j_scale, 1, sc_MPI_SUM);
+    double expected_all[N_SUMS][N_EXPECTED], scale[2];
+    parallel::mpi_allreduce(&expected_loc[0][0], &expected_all[0][0],
+                            static_cast<int>(N_SUMS) * static_cast<int>(N_EXPECTED), sc_MPI_SUM);
+    parallel::mpi_allreduce(scale_loc, scale, 2, sc_MPI_SUM);
+    double const j_scale = scale[0], p_scale = scale[1];
     double expected[N_SUMS];
     for (int c = 0; c < N_SUMS; ++c) expected[c] = expected_all[c][0];
 
@@ -1179,24 +1192,39 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
     // grid resolves it.
     REQUIRE_THAT(m.in_horizon, Catch::Matchers::WithinRel(D0 * 4.0 / 3.0 * M_PI * 8.0, 0.15));
 
-    // The angular momentum of each class, all three components. The classes
-    // whose boundary is the horizon may differ by a cell there, as above;
-    // the others are exact.
-    struct j_case_t { char const* name; std::array<double,3> const* J; int c; bool at_horizon; };
-    for (auto const& jc : { j_case_t{"bound_geo",       &all.J.bound_geo,       BOUND_GEO,       true},
-                            j_case_t{"unbound_geo",     &all.J.unbound_geo,     UNBOUND_GEO,     false},
-                            j_case_t{"bound_bern",      &all.J.bound_bern,      BOUND_BERN,      true},
-                            j_case_t{"unbound_bern",    &all.J.unbound_bern,    UNBOUND_BERN,    true},
-                            j_case_t{"in_horizon",      &all.J.in_horizon,      IN_HORIZON,      true},
-                            j_case_t{"above_threshold", &all.J.above_threshold, ABOVE_THRESHOLD, false},
-                            j_case_t{"total",           &all.J.total,           TOTAL,           false} }) {
-        for (int a = 0; a < 3; ++a) {
-            INFO("J of " << jc.name << ", component " << a << ": " << (*jc.J)[a]
-                 << " (expected " << expected_all[jc.c][1 + a] << ")");
-            REQUIRE_THAT((*jc.J)[a], Catch::Matchers::WithinAbs(
-                expected_all[jc.c][1 + a], jc.at_horizon ? 0.05 : 1e-11 * j_scale));
+    // The angular momentum about the origin, the linear momentum and the
+    // angular momentum about `centre` of each class, all three components.
+    // The classes whose boundary is the horizon may differ by a cell there,
+    // as above; the others are exact.
+    auto const about = angular_momentum_about(centre, all.J, all.P);
+    double const lever = 1.0 + std::sqrt(centre[0]*centre[0] + centre[1]*centre[1] + centre[2]*centre[2]);
+    struct vector_t { char const* name; matter_vector_t const* v; int first; double exact, at_horizon; };
+    for (auto const& q : { vector_t{"J",            &all.J, 1, 1e-11 * j_scale,                     0.05},
+                           vector_t{"P",            &all.P, 4, 1e-11 * p_scale,                     0.05},
+                           vector_t{"J about centre", &about, 7, 1e-11 * (j_scale + lever * p_scale), 0.05 * lever} }) {
+        struct class_t { char const* name; std::array<double,3> matter_vector_t::* member; int c; bool at_horizon; };
+        for (auto const& cls : { class_t{"bound_geo",       &matter_vector_t::bound_geo,       BOUND_GEO,       true},
+                                 class_t{"unbound_geo",     &matter_vector_t::unbound_geo,     UNBOUND_GEO,     false},
+                                 class_t{"bound_bern",      &matter_vector_t::bound_bern,      BOUND_BERN,      true},
+                                 class_t{"unbound_bern",    &matter_vector_t::unbound_bern,    UNBOUND_BERN,    true},
+                                 class_t{"in_horizon",      &matter_vector_t::in_horizon,      IN_HORIZON,      true},
+                                 class_t{"above_threshold", &matter_vector_t::above_threshold, ABOVE_THRESHOLD, false},
+                                 class_t{"total",           &matter_vector_t::total,           TOTAL,           false} }) {
+            for (int a = 0; a < 3; ++a) {
+                double const value = (q.v->*cls.member)[a];
+                INFO(q.name << " of " << cls.name << ", component " << a << ": " << value
+                     << " (expected " << expected_all[cls.c][q.first + a] << ")");
+                REQUIRE_THAT(value, Catch::Matchers::WithinAbs(
+                    expected_all[cls.c][q.first + a], cls.at_horizon ? q.at_horizon : q.exact));
+            }
         }
     }
+    // A change of centre that did nothing would not have passed: the two
+    // angular momenta of the matter as a whole are far apart.
+    for (int a = 0; a < 3; ++a)
+        REQUIRE(std::fabs(about.total[a] - all.J.total[a]) > 1.0);
+    // The momentum along z is all drift: the drift times the volume.
+    REQUIRE_THAT(all.P.total[2], Catch::Matchers::WithinRel(drift[2] * expected[TOTAL] / D0, 1e-12));
     // The rotation shows up about z, and only there for the matter as a whole:
     // J_z = omega * integral of (x^2 + y^2), which nothing cancels. The drift
     // contributes through the part of the grid that is cut off at x = 4.

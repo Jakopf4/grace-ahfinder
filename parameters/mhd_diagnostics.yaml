@@ -26,7 +26,12 @@ mhd_diagnostics:
       horizons separately: bound + unbound + in_horizon = disk_mass.
       grmhd_angular_momentum.dat has the angular momentum about the coordinate
       origin (Jx, Jy, Jz, from the conserved momentum density) of the same
-      classes of matter, and of all the matter on the grid. Only
+      classes of matter, and of all the matter on the grid, and
+      grmhd_linear_momentum.dat their linear momentum (Px, Py, Pz). A disk
+      orbits its hole, not the origin: for every apparent horizon that is
+      found, grmhd_angular_momentum_<name>.dat has the angular momentum of the
+      same classes about the centroid of that horizon, J - c x P, with the
+      centroid in the columns centre_x, centre_y, centre_z. Only
       horizons the apparent-horizon finder currently has are left out; without
       the finder, matter inside a hole is counted as bound or unbound.
 

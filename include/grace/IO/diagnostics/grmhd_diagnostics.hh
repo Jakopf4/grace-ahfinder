@@ -54,7 +54,10 @@
 #include <Kokkos_Core.hpp>
 
 #include <array>
+#include <initializer_list>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace grace {
 
@@ -71,6 +74,8 @@ struct grmhd_diagnostics {
         // to the old file.
         fpath_bound = bdir / "grmhd_bound_mass.dat" ;
         fpath_angmom = bdir / "grmhd_angular_momentum.dat" ;
+        fpath_linmom = bdir / "grmhd_linear_momentum.dat" ;
+        basedir = bdir ;
     }
     //**************************************************************************************************
     void compute_and_write() {
@@ -108,14 +113,14 @@ struct grmhd_diagnostics {
         }
         if ( !std::filesystem::exists(fpath_angmom) and (proc == 0) and (out_every>0)) {
             std::ofstream outfile(fpath_angmom.string());
-            outfile << std::left << std::setw(width) << "Iteration"
-                    << std::left << std::setw(width) << "Time" ;
-            for ( char const* cls : {"bound_geo", "unbound_geo", "bound_bern",
-                                     "unbound_bern", "in_horizon", "total"} )
-                for ( char const* comp : {"Jx_", "Jy_", "Jz_"} )
-                    outfile << std::left << std::setw(width) << (std::string(comp) + cls) ;
-            outfile << '\n' ;
+            write_vector_header(outfile, "J") ;
         }
+        if ( !std::filesystem::exists(fpath_linmom) and (proc == 0) and (out_every>0)) {
+            std::ofstream outfile(fpath_linmom.string());
+            write_vector_header(outfile, "P") ;
+        }
+        // The files of the angular momentum about a horizon are started when
+        // the horizon is first found.
 
         parallel::mpi_barrier() ; 
     }
@@ -128,12 +133,25 @@ struct grmhd_diagnostics {
         //   bound_mass : the latter split into bound and unbound matter outside
         //                the apparent horizons, and what is inside them, so
         //                bound + unbound + in_horizon = disk_mass.
-        //   angmom     : the angular momentum about the origin of each of those.
+        //   linmom     : the linear momentum of each of those,
+        //   angmom     : and their angular momentum about the origin.
         auto const matter = integrate_matter(
             disk_rho_thresh, on_device(grace::eos::get().enthalpy_at_infinity()),
             interiors_of_found_horizons() ) ;
         bound_mass = matter.mass ;
+        linmom     = matter.P ;
         angmom     = matter.J ;
+
+        // A disk orbits its hole, which in a binary is neither at the origin
+        // nor at rest, so the angular momentum of the matter is also given
+        // about each horizon that is found. The centre is the centroid, the
+        // point the flux of angular momentum through the horizon is taken about.
+        angmom_about.clear() ;
+        for ( auto const* horizon : found_horizons() ) {
+            auto const& centre = horizon->last.centroid ;
+            angmom_about.push_back({ horizon->name, centre,
+                                     angular_momentum_about(centre, matter.J, matter.P) }) ;
+        }
         disk_mass  = bound_mass.above_threshold ;
         total_mass = bound_mass.total ;
 
@@ -148,6 +166,34 @@ struct grmhd_diagnostics {
     }
     //**************************************************************************************************
     private: 
+    //**************************************************************************************************
+    // A file with a vector for each class of matter: its header, where
+    // `symbol` is J or P and `leading` are the columns that come first, ...
+    static void write_vector_header(std::ofstream& outfile, char const* symbol,
+                                    std::initializer_list<char const*> leading = {}) {
+        static constexpr const size_t width = 20 ;
+        outfile << std::left << std::setw(width) << "Iteration"
+                << std::left << std::setw(width) << "Time" ;
+        for ( char const* column : leading )
+            outfile << std::left << std::setw(width) << column ;
+        for ( char const* cls : {"bound_geo", "unbound_geo", "bound_bern",
+                                 "unbound_bern", "in_horizon", "total"} )
+            for ( char const* comp : {"x_", "y_", "z_"} )
+                outfile << std::left << std::setw(width) << (std::string(symbol) + comp + cls) ;
+        outfile << '\n' ;
+    }
+    // ... and one of its rows.
+    static void write_vector_row(std::ofstream& outfile, size_t iter, double time,
+                                 matter_vector_t const& v,
+                                 std::initializer_list<double> leading = {}) {
+        outfile << std::scientific << std::setprecision(16) ;
+        outfile << std::left << iter << '\t' << std::left << time ;
+        for ( double const value : leading ) outfile << '\t' << std::left << value ;
+        for ( auto const* u : { &v.bound_geo, &v.unbound_geo, &v.bound_bern,
+                                &v.unbound_bern, &v.in_horizon, &v.total } )
+            for ( double const comp : *u ) outfile << '\t' << std::left << comp ;
+        outfile << '\n' ;
+    }
     //**************************************************************************************************
     void output() {
         int proc = parallel::mpi_comm_rank() ;
@@ -174,12 +220,20 @@ struct grmhd_diagnostics {
                       << std::left << bound_mass.in_horizon   << '\n' ;
 
             std::ofstream angmomfile(fpath_angmom.string(), std::ios::app) ;
-            angmomfile << std::scientific << std::setprecision(16) ;
-            angmomfile << std::left << iter << '\t' << std::left << time ;
-            for ( auto const* J : { &angmom.bound_geo, &angmom.unbound_geo, &angmom.bound_bern,
-                                    &angmom.unbound_bern, &angmom.in_horizon, &angmom.total } )
-                for ( double const comp : *J ) angmomfile << '\t' << std::left << comp ;
-            angmomfile << '\n' ;
+            write_vector_row(angmomfile, iter, time, angmom) ;
+
+            std::ofstream linmomfile(fpath_linmom.string(), std::ios::app) ;
+            write_vector_row(linmomfile, iter, time, linmom) ;
+
+            for ( auto const& about : angmom_about ) {
+                auto const path = basedir / ("grmhd_angular_momentum_" + about.horizon + ".dat") ;
+                bool const is_new = !std::filesystem::exists(path) ;
+                std::ofstream file(path.string(), std::ios::app) ;
+                if ( is_new )
+                    write_vector_header(file, "J", {"centre_x", "centre_y", "centre_z"}) ;
+                write_vector_row(file, iter, time, about.J,
+                                 {about.centre[0], about.centre[1], about.centre[2]}) ;
+            }
         }
         parallel::mpi_barrier() ;
     }
@@ -195,8 +249,18 @@ struct grmhd_diagnostics {
     int out_every               ; //!< Output frequency
     std::filesystem::path fpath ; //!< Output file path
     std::filesystem::path fpath_bound ; //!< Output file of the bound / unbound split
-    matter_angular_momentum_t angmom {} ; //!< Angular momentum of the same classes of matter
+    matter_vector_t angmom {} ; //!< Angular momentum of the same classes of matter, about the origin
     std::filesystem::path fpath_angmom ; //!< Output file of the angular momentum
+    matter_vector_t linmom {} ; //!< Linear momentum of the same classes of matter
+    std::filesystem::path fpath_linmom ; //!< Output file of the linear momentum
+    //! The angular momentum about an apparent horizon that is found.
+    struct about_horizon_t {
+        std::string          horizon ; //!< its name
+        std::array<double,3> centre ;  //!< its centroid
+        matter_vector_t      J ;
+    } ;
+    std::vector<about_horizon_t> angmom_about {} ; //!< One for each horizon that is found
+    std::filesystem::path basedir ; //!< Where grmhd_angular_momentum_<horizon>.dat go
     //**************************************************************************************************
 } ;
 

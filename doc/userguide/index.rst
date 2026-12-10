@@ -156,7 +156,15 @@ in ``./output_scalar/`` alongside the scalar reductions:
   it is cold and dilute: 1 for an ideal gas or a piecewise polytrope, and
   for a tabulated equation of state a function of the electron fraction
   taken from the table's coldest isotherm (printed at start-up). ``grmhd_angular_momentum.dat`` has the angular momentum about
-  the coordinate origin of the same classes of matter.
+  the coordinate origin of the same classes of matter, and
+  ``grmhd_linear_momentum.dat`` their linear momentum. A disk orbits its
+  hole, which in a binary is neither at the origin nor at rest, so for
+  every apparent horizon that is found
+  ``grmhd_angular_momentum_<name>.dat`` has the angular momentum of the
+  same classes about the centroid of that horizon,
+  :math:`\mathbf{J} - \mathbf{c} \times \mathbf{P}`. That is the point
+  the flux ``ldot`` through the horizon is taken about, so the two can be
+  set against each other.
 - ``mag_energy``: domain-integrated electromagnetic energy in
   ``E_em.dat``.
 - ``co_tracker``: compact-object positions.
