@@ -115,17 +115,25 @@ make_div_preserving_prolongation_task(
        n, ngz
     } ; 
 
-    Kokkos::TeamPolicy 
-        policy{
-            exec_space, static_cast<int>(qid.size()), Kokkos::AUTO
-        } ;
+    using op_t = decltype(functor) ; 
 
-    task._run = [functor,policy] (view_alias_t alias) mutable {
+    task._run = [functor,exec_space] (view_alias_t alias) mutable {
         functor.set_data_ptr(alias) ; 
         #ifdef INSERT_FENCE_DEBUG_TASKS_
         GRACE_TRACE_DBG("Prolong start.") ; 
         #endif 
-        Kokkos::parallel_for("prolong_ghostzones_div_preserving", policy, functor) ; 
+        // Two loops on one stream, so the second starts after the first is done:
+        // the inner faces read the shared faces.
+        Kokkos::MDRangePolicy<Kokkos::Rank<5, Kokkos::Iterate::Left>, typename op_t::shared_faces_tag>
+            policy_shared{
+                exec_space, {0,0,0,0,0}, functor.iter_range()
+            } ;
+        Kokkos::MDRangePolicy<Kokkos::Rank<5, Kokkos::Iterate::Left>, typename op_t::inner_faces_tag>
+            policy_inner{
+                exec_space, {0,0,0,0,0}, functor.iter_range()
+            } ;
+        Kokkos::parallel_for("prolong_ghostzones_div_preserving_shared_faces", policy_shared, functor) ; 
+        Kokkos::parallel_for("prolong_ghostzones_div_preserving_inner_faces", policy_inner, functor) ; 
         #ifdef INSERT_FENCE_DEBUG_TASKS_
         Kokkos::fence(); 
         GRACE_TRACE_DBG("Prolong end.");

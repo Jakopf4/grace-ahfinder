@@ -117,6 +117,11 @@ struct prolong_op {
 template< element_kind_t elem_kind, typename view_t > 
 struct div_free_prolong_op {
 
+    // The fill is two loops, run one after the other: first the fine faces that lie
+    // on a coarse face, then the faces in between, which read the first set.
+    struct shared_faces_tag {} ;
+    struct inner_faces_tag {} ;
+
     view_t view_x,view_y,view_z, cbuf_x,cbuf_y,cbuf_z ; 
     readonly_view_t<size_t> view_qid, cbuf_qid ; 
     readonly_view_t<uint8_t> eid ; 
@@ -209,19 +214,40 @@ struct div_free_prolong_op {
     // CHECK I think that looping in reverse direction for lower 
     // faces / edges / corners is fine here, instead of filling 
     // u_{-2,j,k} we fill u_{+2,j,k} but the rest should be equivalent. 
-    
-    template< typename team_handle_t >
+
+    // Loop bounds: coarse cells of one ghost element, variables, elements.
+    // Call after set_data_ptr, the number of variables is read from the fine view.
+    Kokkos::Array<int64_t,5> iter_range() const 
+    {
+        int64_t const g  = static_cast<int64_t>(transf.ngz/2) ; 
+        int64_t const n  = static_cast<int64_t>(transf.nx/2) ; 
+        int64_t const nv = static_cast<int64_t>(view_x.extent(GRACE_NSPACEDIM)) ; 
+        int64_t const nq = static_cast<int64_t>(view_qid.extent(0)) ; 
+        if constexpr ( elem_kind == FACE ) {
+            return Kokkos::Array<int64_t,5>{g,n,n,nv,nq} ; 
+        } else if constexpr ( elem_kind == EDGE ) {
+            return Kokkos::Array<int64_t,5>{g,g,n,nv,nq} ; 
+        } else {
+            return Kokkos::Array<int64_t,5>{g,g,g,nv,nq} ; 
+        }
+    }
+
+    // In all these kernels:
+    // i_c, j_c, k_c loop over coarse cells --> -2 in TR notation
+    // i_f, j_f, k_f are the corresponding fine indices --> also -2 in TR notation
+
+    // phase 1: fill data in fine faces shared
+    //          with coarse faces 
+    // Reads the coarse buffer only. Each coarse cell writes its own fine faces,
+    // so the iterations can run in any order.
     KOKKOS_INLINE_FUNCTION
-    void operator() (team_handle_t const& team) const 
+    void operator() (shared_faces_tag, size_t i, size_t j, size_t k, size_t ivar, size_t iq) const 
     {
         using namespace Kokkos ; 
-        // block-idx maps to the element index 
-        auto const iq = team.league_rank() ; 
         // extract quadrant and cbuf ids
         auto qid = view_qid(iq) ; 
         auto cid = cbuf_qid(iq) ; 
         auto e_id = eid(iq) ; 
-        // get some subviews real quick
         // fine views
         auto const u = subview(
             view_x, VEC(ALL(),ALL(),ALL()), ALL(), qid 
@@ -243,157 +269,138 @@ struct div_free_prolong_op {
             cbuf_z, VEC(ALL(),ALL(),ALL()), ALL(), cid 
         ) ; 
 
-        size_t extents[4] ;
-        if constexpr ( elem_kind == FACE ) {
-            extents[0] = transf.ngz/2; 
-            extents[1] = extents[2] = transf.nx/2 ;
-            extents[3] = u.extent(GRACE_NSPACEDIM);
-        } else if constexpr ( elem_kind == EDGE ) {
-            extents[0] = extents[1] = transf.ngz/2; 
-            extents[2] = transf.nx / 2;
-            extents[3] = u.extent(GRACE_NSPACEDIM);
-        } else {
-            extents[0] = extents[1] = extents[2] = transf.ngz/2; 
-            extents[3] = u.extent(GRACE_NSPACEDIM);
-        }
-
-        TeamThreadMDRange<Rank<4>, team_handle_t> range(team,extents[0],extents[1],extents[2],extents[3]) ;
-        
         // create a minmod limiter 
         minmod limiter {}; 
 
-        // In all these kernels:
-        // i_c, j_c, k_c loop over coarse cells --> -2 in TR notation
-        // i_f, j_f, k_f are the corresponding fine indices --> also -2 in TR notation
-
-        // phase 1: fill data in fine faces shared
-        //          with coarse faces 
-        parallel_for(range, 
-            [=, this](int i, int j, int k, int ivar)
-            {
-                size_t i_f,j_f,k_f ; 
-                transf.compute_indices<elem_kind,false>(
-                    2*i,2*j,2*k, i_f,j_f,k_f, e_id, false 
-                ) ;
-                size_t i_c,j_c,k_c ; 
-                transf.compute_indices<elem_kind,false>(
-                    i,j,k, i_c,j_c,k_c, e_id, true /* half nx */, true /*stag g/2*/
-                ) ; 
-
-                // we don't want to fill if we have fine data 
-                bool fill_x{true}, fill_y{true}, fill_z{true} ; 
-                if ( i_f == transf.first_index<elem_kind>(0,e_id,false/*half ncells*/) and have_fine_data(0,0,iq) ) {
-                    fill_x = false ; 
-                }
-                if ( j_f == transf.first_index<elem_kind>(1,e_id,false/*half ncells*/) and have_fine_data(1,0,iq) ) {
-                    fill_y = false ; 
-                }
-                if ( k_f == transf.first_index<elem_kind>(2,e_id,false/*half ncells*/) and have_fine_data(2,0,iq) ) {
-                    fill_z = false ; 
-                }
-
-                fill_inside_face(
-                    i_c,j_c,k_c,
-                    i_f,j_f,k_f,ivar,
-                    u,v,w,
-                    U,V,W,
-                    limiter,
-                    fill_x,fill_y,fill_z) ; 
-                
-                // now we need to fill the last face at the end 
-                // if there is no fine data 
-                if ( (i_f == transf.last_index<elem_kind>(0,e_id,false/*half ncells*/) and (not have_fine_data(0,1,iq))) ) {
-                    fill_inside_face(
-                        i_c+1,j_c,k_c,
-                        i_f+2,j_f,k_f,ivar,
-                        u,v,w,
-                        U,V,W,
-                        limiter,
-                        true,false,false) ; 
-                }
-                if ( (j_f == transf.last_index<elem_kind>(1,e_id,false/*half ncells*/) and (not have_fine_data(1,1,iq))) ) {
-                    fill_inside_face(
-                        i_c,j_c+1,k_c,
-                        i_f,j_f+2,k_f,ivar,
-                        u,v,w,
-                        U,V,W,
-                        limiter,
-                        false,true,false) ; 
-                }
-                if ( (k_f == transf.last_index<elem_kind>(2,e_id,false/*half ncells*/) and (not have_fine_data(2,1,iq))) ) {
-                    fill_inside_face(
-                        i_c,j_c,k_c+1,
-                        i_f,j_f,k_f+2,ivar,
-                        u,v,w,
-                        U,V,W,
-                        limiter,
-                        false,false,true) ; 
-                }
-
-            }
-        ) ; 
-        team.team_barrier() ; 
-        // phase 2:
-        // fill all faces not shared with coarse cell
-        parallel_for(range, 
-            [=, this](int i, int j, int k, int ivar)
-            {
-                size_t i_f,j_f,k_f ; 
-                transf.compute_indices<elem_kind,false>(
-                    2*i,2*j,2*k, i_f,j_f,k_f, e_id, false 
-                ) ;
-                size_t i_c,j_c,k_c ; 
-                transf.compute_indices<elem_kind,false>(
-                    i,j,k, i_c,j_c,k_c, e_id, true /* half nx */, true /*stag gz*/
-                ) ; 
-
-                // Compute 
-                // Uxx = 1/8 sum_{i,j,k=+-1} ij v_{i,2j,k} + ik w_{i,j,2k} (TR 11)
-                // Vyy = 1/8 sum_{i,j,k=+-1} ij u_{2i,j,k} + jk w_{i,j,2k} (TR 11)
-                // Wzz = 1/8 sum_{i,j,k=+-1} ik u_{2i,j,k} + jk v_{i,2j,k} (TR 11)
-                // Uxyz = 1/8 sum_{i,j,k=+-1} ijk u_{2i,j,k} / ( (dy)^2 + (dz)^2 ) (TR 12)
-                // Vxyz = 1/8 sum_{i,j,k=+-1} ijk v_{i,2j,k} / ( (dx)^2 + (dz)^2 ) (TR 12)
-                // Wxyz = 1/8 sum_{i,j,k=+-1} ijk v_{i,j,wk} / ( (dx)^2 + (dy)^2 ) (TR 12)
-                double Uxx{0},Vyy{0},Wzz{0} ; 
-                double Uxyz{0}, Vxyz{0}, Wxyz{0} ; 
-                for( int ii=0; ii<=+1; ii+=1) {
-                    for( int jj=0; jj<=+1; jj+=1) {
-                        for( int kk=0; kk<=+1; kk+=1) {
-
-                            int is = (ii ? +1 : -1) ;
-                            int js = (jj ? +1 : -1) ; 
-                            int ks = (kk ? +1 : -1) ; 
-
-                            Uxx += is*js*v(i_f+ii  ,j_f+2*jj,k_f+kk,ivar) + is*ks*w(i_f+ii,j_f+jj  ,k_f+2*kk,ivar);
-                            Vyy += is*js*u(i_f+2*ii,j_f+jj  ,k_f+kk,ivar) + js*ks*w(i_f+ii,j_f+jj  ,k_f+2*kk,ivar);
-                            Wzz += is*ks*u(i_f+2*ii,j_f+jj  ,k_f+kk,ivar) + js*ks*v(i_f+ii,j_f+2*jj,k_f+kk  ,ivar);
-                             
-                            Uxyz += is*js*ks*u(i_f+2*ii,j_f+jj  ,k_f+kk  ,ivar) ; 
-                            Vxyz += is*js*ks*v(i_f+ii  ,j_f+2*jj,k_f+kk  ,ivar) ; 
-                            Wxyz += is*js*ks*w(i_f+ii  ,j_f+jj  ,k_f+2*kk,ivar) ; 
-                        }
-                    }
-                }
-                Uxx *= 0.125 ; Vyy *= 0.125; Wzz *= 0.125 ; 
-                Uxyz *= 0.0625; Vxyz *= 0.0625; Wxyz *= 0.0625;
-
-                // here we fill 
-                // u_{0, j, k} = 1/2 (u_{2,j,k}+u_{-2,j,k}) + Uxx + k dz^2 Vxyz + j dy^2 Wxyz (TR 8)
-                // v_{j, 0, k} = 1/2 (v_{j,2,k}+u_{j,-2,k}) + Vyy + j dx^2 Wxyz + k dz^2 Uxyz (TR 9)
-                // w_{j, k, 0} = 1/2 (w_{j,k,2}+w_{j,k,-2}) + Wzz + j dy^2 Uxyz + k dx^2 Vxyz (TR 10)
-                for( int jj=0; jj<=+1; jj++) {
-                    for( int kk=0; kk<=+1; kk++) {
-                        int js = jj ? +1 : -1 ; 
-                        int ks = kk ? +1 : -1 ; 
-                        u(i_f+1 ,j_f+jj,k_f+kk,ivar) = 0.5 * (u(i_f   ,j_f+jj,k_f+kk,ivar)+u(i_f+2 ,j_f+jj,k_f+kk,ivar)) + Uxx + ks * Vxyz + js * Wxyz ; 
-                        v(i_f+jj,j_f+1 ,k_f+kk,ivar) = 0.5 * (v(i_f+jj,j_f   ,k_f+kk,ivar)+v(i_f+jj,j_f+2 ,k_f+kk,ivar)) + Vyy + js * Wxyz + ks * Uxyz ; 
-                        w(i_f+jj,j_f+kk,k_f+1 ,ivar) = 0.5 * (w(i_f+jj,j_f+kk,k_f   ,ivar)+w(i_f+jj,j_f+kk,k_f+2 ,ivar)) + Wzz + ks * Uxyz + js * Vxyz ; 
-                    }
-                }
-            }
+        size_t i_f,j_f,k_f ; 
+        transf.compute_indices<elem_kind,false>(
+            2*i,2*j,2*k, i_f,j_f,k_f, e_id, false 
         ) ;
+        size_t i_c,j_c,k_c ; 
+        transf.compute_indices<elem_kind,false>(
+            i,j,k, i_c,j_c,k_c, e_id, true /* half nx */, true /*stag g/2*/
+        ) ; 
+
+        // we don't want to fill if we have fine data 
+        bool fill_x{true}, fill_y{true}, fill_z{true} ; 
+        if ( i_f == transf.first_index<elem_kind>(0,e_id,false/*half ncells*/) and have_fine_data(0,0,iq) ) {
+            fill_x = false ; 
+        }
+        if ( j_f == transf.first_index<elem_kind>(1,e_id,false/*half ncells*/) and have_fine_data(1,0,iq) ) {
+            fill_y = false ; 
+        }
+        if ( k_f == transf.first_index<elem_kind>(2,e_id,false/*half ncells*/) and have_fine_data(2,0,iq) ) {
+            fill_z = false ; 
+        }
+
+        fill_inside_face(
+            i_c,j_c,k_c,
+            i_f,j_f,k_f,ivar,
+            u,v,w,
+            U,V,W,
+            limiter,
+            fill_x,fill_y,fill_z) ; 
         
-        
+        // now we need to fill the last face at the end 
+        // if there is no fine data 
+        if ( (i_f == transf.last_index<elem_kind>(0,e_id,false/*half ncells*/) and (not have_fine_data(0,1,iq))) ) {
+            fill_inside_face(
+                i_c+1,j_c,k_c,
+                i_f+2,j_f,k_f,ivar,
+                u,v,w,
+                U,V,W,
+                limiter,
+                true,false,false) ; 
+        }
+        if ( (j_f == transf.last_index<elem_kind>(1,e_id,false/*half ncells*/) and (not have_fine_data(1,1,iq))) ) {
+            fill_inside_face(
+                i_c,j_c+1,k_c,
+                i_f,j_f+2,k_f,ivar,
+                u,v,w,
+                U,V,W,
+                limiter,
+                false,true,false) ; 
+        }
+        if ( (k_f == transf.last_index<elem_kind>(2,e_id,false/*half ncells*/) and (not have_fine_data(2,1,iq))) ) {
+            fill_inside_face(
+                i_c,j_c,k_c+1,
+                i_f,j_f,k_f+2,ivar,
+                u,v,w,
+                U,V,W,
+                limiter,
+                false,false,true) ; 
+        }
+    }
+
+    // phase 2:
+    // fill all faces not shared with coarse cell
+    // Reads faces at even offsets along their normal (phase 1), writes the odd
+    // ones in between, so this loop must start after phase 1 has finished.
+    KOKKOS_INLINE_FUNCTION
+    void operator() (inner_faces_tag, size_t i, size_t j, size_t k, size_t ivar, size_t iq) const 
+    {
+        using namespace Kokkos ; 
+        auto qid = view_qid(iq) ; 
+        auto e_id = eid(iq) ; 
+        // fine views
+        auto const u = subview(
+            view_x, VEC(ALL(),ALL(),ALL()), ALL(), qid 
+        ) ; 
+        auto const v = subview(
+            view_y, VEC(ALL(),ALL(),ALL()), ALL(), qid 
+        ) ; 
+        auto const w = subview(
+            view_z, VEC(ALL(),ALL(),ALL()), ALL(), qid 
+        ) ; 
+
+        size_t i_f,j_f,k_f ; 
+        transf.compute_indices<elem_kind,false>(
+            2*i,2*j,2*k, i_f,j_f,k_f, e_id, false 
+        ) ;
+
+        // Compute 
+        // Uxx = 1/8 sum_{i,j,k=+-1} ij v_{i,2j,k} + ik w_{i,j,2k} (TR 11)
+        // Vyy = 1/8 sum_{i,j,k=+-1} ij u_{2i,j,k} + jk w_{i,j,2k} (TR 11)
+        // Wzz = 1/8 sum_{i,j,k=+-1} ik u_{2i,j,k} + jk v_{i,2j,k} (TR 11)
+        // Uxyz = 1/8 sum_{i,j,k=+-1} ijk u_{2i,j,k} / ( (dy)^2 + (dz)^2 ) (TR 12)
+        // Vxyz = 1/8 sum_{i,j,k=+-1} ijk v_{i,2j,k} / ( (dx)^2 + (dz)^2 ) (TR 12)
+        // Wxyz = 1/8 sum_{i,j,k=+-1} ijk v_{i,j,wk} / ( (dx)^2 + (dy)^2 ) (TR 12)
+        double Uxx{0},Vyy{0},Wzz{0} ; 
+        double Uxyz{0}, Vxyz{0}, Wxyz{0} ; 
+        for( int ii=0; ii<=+1; ii+=1) {
+            for( int jj=0; jj<=+1; jj+=1) {
+                for( int kk=0; kk<=+1; kk+=1) {
+
+                    int is = (ii ? +1 : -1) ;
+                    int js = (jj ? +1 : -1) ; 
+                    int ks = (kk ? +1 : -1) ; 
+
+                    Uxx += is*js*v(i_f+ii  ,j_f+2*jj,k_f+kk,ivar) + is*ks*w(i_f+ii,j_f+jj  ,k_f+2*kk,ivar);
+                    Vyy += is*js*u(i_f+2*ii,j_f+jj  ,k_f+kk,ivar) + js*ks*w(i_f+ii,j_f+jj  ,k_f+2*kk,ivar);
+                    Wzz += is*ks*u(i_f+2*ii,j_f+jj  ,k_f+kk,ivar) + js*ks*v(i_f+ii,j_f+2*jj,k_f+kk  ,ivar);
+                     
+                    Uxyz += is*js*ks*u(i_f+2*ii,j_f+jj  ,k_f+kk  ,ivar) ; 
+                    Vxyz += is*js*ks*v(i_f+ii  ,j_f+2*jj,k_f+kk  ,ivar) ; 
+                    Wxyz += is*js*ks*w(i_f+ii  ,j_f+jj  ,k_f+2*kk,ivar) ; 
+                }
+            }
+        }
+        Uxx *= 0.125 ; Vyy *= 0.125; Wzz *= 0.125 ; 
+        Uxyz *= 0.0625; Vxyz *= 0.0625; Wxyz *= 0.0625;
+
+        // here we fill 
+        // u_{0, j, k} = 1/2 (u_{2,j,k}+u_{-2,j,k}) + Uxx + k dz^2 Vxyz + j dy^2 Wxyz (TR 8)
+        // v_{j, 0, k} = 1/2 (v_{j,2,k}+u_{j,-2,k}) + Vyy + j dx^2 Wxyz + k dz^2 Uxyz (TR 9)
+        // w_{j, k, 0} = 1/2 (w_{j,k,2}+w_{j,k,-2}) + Wzz + j dy^2 Uxyz + k dx^2 Vxyz (TR 10)
+        for( int jj=0; jj<=+1; jj++) {
+            for( int kk=0; kk<=+1; kk++) {
+                int js = jj ? +1 : -1 ; 
+                int ks = kk ? +1 : -1 ; 
+                u(i_f+1 ,j_f+jj,k_f+kk,ivar) = 0.5 * (u(i_f   ,j_f+jj,k_f+kk,ivar)+u(i_f+2 ,j_f+jj,k_f+kk,ivar)) + Uxx + ks * Vxyz + js * Wxyz ; 
+                v(i_f+jj,j_f+1 ,k_f+kk,ivar) = 0.5 * (v(i_f+jj,j_f   ,k_f+kk,ivar)+v(i_f+jj,j_f+2 ,k_f+kk,ivar)) + Vyy + js * Wxyz + ks * Uxyz ; 
+                w(i_f+jj,j_f+kk,k_f+1 ,ivar) = 0.5 * (w(i_f+jj,j_f+kk,k_f   ,ivar)+w(i_f+jj,j_f+kk,k_f+2 ,ivar)) + Wzz + ks * Uxyz + js * Vxyz ; 
+            }
+        }
     }
 
 } ; 

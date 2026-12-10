@@ -425,8 +425,7 @@ void evolve_impl() {
     } else {
         ERROR("Unrecognised time-stepper.") ;
     }
-    Kokkos::deep_copy(state_p,state) ;
-    grace::deep_copy(sstate_p,sstate) ;
+    // No copy of the state to scratch here: the next step makes it when it starts.
 
     #if GRACE_METRIC_EVOL == GRACE_METRIC_EVOL_Z4
     // Fill Hamiltonian and momentum constraints once per full RK step.
@@ -505,6 +504,8 @@ void flag_fofc_cells(
     // above any realistic lapse triggers the lenient branch unconditionally.
     c2p_pars.alp_bh_thresh = 1e30 ;
     auto dcoords  = grace::coordinate_system::get().get_device_coord_system() ;
+    // Density below which c2p resets a cell to atmosphere (same test as conservs_to_prims).
+    double const rho_atmo_thr = atmo.rho_fl * (1.0 + atmo.atmo_tol) ;
 
     // Per-substep reset: byte-flag tag views and the 3-element compact-slot
     // counters.  Lists are oversized to (worst-case interior) * nq so no
@@ -617,6 +618,8 @@ void flag_fofc_cells(
         double rtp[3] ;
         dcoords.cart_to_sph(xyz,rtp) ;
 
+        double const D_tent = cons[DENSL] / metric.sqrtg() ;   // the dry run rescales cons in place
+
         grmhd_prims_array_t prims{} ;
         c2p_err_t c2p_errors ;
         bool const floored = conservs_to_prims<eos_t>(
@@ -637,12 +640,20 @@ void flag_fofc_cells(
             aux(VEC(i,j,k), C2P_ERR_, q) = static_cast<double>(prev_err | fofc_bits) ;
 
             // 6 faces touching cell (i,j,k):
-            Kokkos::atomic_or(&fofc_faces(VEC(i,  j,  k  ), 0, q), int8_t{1});  // -x face
-            Kokkos::atomic_or(&fofc_faces(VEC(i+1,j,  k  ), 0, q), int8_t{1});  // +x face
-            Kokkos::atomic_or(&fofc_faces(VEC(i,  j,  k  ), 1, q), int8_t{1});  // -y
-            Kokkos::atomic_or(&fofc_faces(VEC(i,  j+1,k  ), 1, q), int8_t{1});  // +y
-            Kokkos::atomic_or(&fofc_faces(VEC(i,  j,  k  ), 2, q), int8_t{1});  // -z
-            Kokkos::atomic_or(&fofc_faces(VEC(i,  j,  k+1), 2, q), int8_t{1});  // +z
+            // Quiet cell: atmosphere before and after the substep, it is reset whatever its fluxes.
+            // It tags only the faces it shares with matter; any other cell tags all 6 faces.
+            bool const quiet = !dmp_violated && D_tent < rho_atmo_thr
+                && new_state(VEC(i,j,k),DENS_,q) < rho_atmo_thr * metric.sqrtg() ;
+            auto const tag = [&] (VEC(int fi,int fj,int fk), int dir, VEC(int ni,int nj,int nk)) {
+                if ( !quiet || aux(VEC(ni,nj,nk),RHO_,q) >= rho_atmo_thr )
+                    Kokkos::atomic_or(&fofc_faces(VEC(fi,fj,fk), dir, q), int8_t{1}) ;
+            } ;
+            tag(VEC(i,  j,  k  ), 0, VEC(i-1,j,  k  )) ;  // -x face, neighbour across it
+            tag(VEC(i+1,j,  k  ), 0, VEC(i+1,j,  k  )) ;  // +x face
+            tag(VEC(i,  j,  k  ), 1, VEC(i,  j-1,k  )) ;  // -y
+            tag(VEC(i,  j+1,k  ), 1, VEC(i,  j+1,k  )) ;  // +y
+            tag(VEC(i,  j,  k  ), 2, VEC(i,  j,  k-1)) ;  // -z
+            tag(VEC(i,  j,  k+1), 2, VEC(i,  j,  k+1)) ;  // +z
 
 #ifdef GRACE_FOFC_CORRECT_EMF
             // 12 edges touching cell (i,j,k):  only flagged when the CT edge-EMF

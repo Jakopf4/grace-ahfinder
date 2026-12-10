@@ -118,10 +118,10 @@ void executor::reset() {
 
     T.status = (R.pending == 0 ? status_id_t::READY : status_id_t::WAITING);
 
+    // GPU events are left as they are: gpu_task_t::run records them again,
+    // which replaces their old state. No device call is needed here.
     if ( T.kind == task_kind_t::MPI_TRANSFER) {
       reinterpret_cast<mpi_task_t*>(R.t)->mpi_req = MPI_REQUEST_NULL ; 
-    } else if ( T.kind == task_kind_t::GPU_KERNEL ) {
-      reinterpret_cast<gpu_task_t*>(R.t)->dev_event.reset() ; 
     }
     
     if (R.pending == 0)

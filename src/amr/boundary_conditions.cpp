@@ -68,6 +68,8 @@ void apply_boundary_conditions(
     spdlog::stopwatch sw ; 
     auto& ghost = grace::amr_ghosts::get() ; 
     auto& halo_executor = ghost.get_task_executor() ; 
+    // The fill runs on its own streams: everything launched before it must be finished.
+    Kokkos::fence() ;
     halo_executor.run(view_alias_t{&vars,&vars_p,&stag_vars,&stag_vars_p,dt,dtfact}) ; 
     halo_executor.reset();
     Kokkos::fence() ; 

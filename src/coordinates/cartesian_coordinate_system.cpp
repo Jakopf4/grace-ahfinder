@@ -79,6 +79,10 @@ void cartesian_coordinate_system_impl_t::update_grid_structure(int nq_new)
             vx[2] + qx_i[2] * dx * dx_tree
         }) ; 
     }
+    // Device copies handed out by get_device_coord_system(). They are built here, once per
+    // grid change: building them on every call cost two device allocations per kernel launch.
+    deep_copy_vec_to_const_view(qdx_d, qdx_h) ;
+    deep_copy_vec_to_const_2D_view(qx_d, qx_h) ;
 }
 
 cartesian_coordinate_system_impl_t::cartesian_coordinate_system_impl_t()

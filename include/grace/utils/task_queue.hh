@@ -94,12 +94,12 @@ struct gpu_task_t : public task_t {
     gpu_task_t( gpu_task_t && other ) = default ; 
 
     void run(view_alias_t alias) override {
-        // note need to remember to reset event and attach it to stream where kernel is running 
-        // INSIDE _run 
         ASSERT( status == status_id_t::READY, "Attempting to run task that is not ready") ;
         ASSERT( stream != nullptr, "Attempting to run on a null stream") ; 
         status = status_id_t::RUNNING ; 
-        dev_event.reset() ; 
+        // The event is reused: recording it again replaces its old state (HIP and CUDA).
+        // This needs the previous recording to be finished, which executor::run guarantees.
+        ASSERT_DBG( dev_event.query() == DEVICE_SUCCESS, "Event of task " << task_id << " is still pending and cannot be recorded again") ;
         _run(alias) ; 
         dev_event.record(*stream) ; 
         #ifdef GRACE_ENABLE_SYCL 

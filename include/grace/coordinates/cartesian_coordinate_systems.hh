@@ -717,8 +717,9 @@ class cartesian_coordinate_system_impl_t
       out.is_cks = is_cks ; 
       out.bh_spin = bh_spin ; 
 
-      deep_copy_vec_to_const_view(out.qdx, qdx_h) ; 
-      deep_copy_vec_to_const_2D_view(out.qx, qx_h) ; 
+      // Handles to the device arrays built in update_grid_structure: nothing is allocated here.
+      out.qdx = qdx_d ; 
+      out.qx  = qx_d ; 
 
       return out ; 
     }
@@ -728,6 +729,9 @@ class cartesian_coordinate_system_impl_t
     //! Tree vertices and spacings        
     std::vector<std::array<double,3>> qx_h ; //! Physical cartesian coordinates of quadrant's lower-left corner
     std::vector<double> qdx_h ;              //! Physical cartesian cell-spacing within each quadrant
+    //! Device copies of qx_h and qdx_h, rebuilt only in update_grid_structure
+    readonly_twod_view_t<double,3> qx_d ;
+    readonly_view_t<double> qdx_d ;
     //! Are the coordinates Kerr-Schild?
     bool is_cks ; 
     //! BH spin for CKS 
