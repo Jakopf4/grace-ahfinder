@@ -578,8 +578,8 @@ grace::tabulated_eos_t read_scollapse_table(std::string const& fname, std::strin
     GRACE_INFO("Atmosphere settings: rho: {}, temperature: {}, ye: {}", rho_floor, temp_floor, ye_atmo) ; 
 
     // read in the cold table
-    Kokkos::View<double **, grace::default_execution_space> cold_tables("eos_cold_table") ;
-    Kokkos::View<double *, grace::default_execution_space> cold_table_rho("eos_cold_table_log_rho") ;
+    Kokkos::View<double **, grace::default_execution_space> cold_tables("eos_cold_table", 0, 0) ;
+    Kokkos::View<double *, grace::default_execution_space> cold_table_rho("eos_cold_table_log_rho", 0) ;
     double cold_energy_shift, cold_baryon_mass ;
     GRACE_INFO("Reading cold table {}", cold_tab_fname) ;
     read_cold_table(
@@ -943,8 +943,8 @@ grace::tabulated_eos_t read_compose_table(std::string const& fname, std::string 
     }
 
     // read in the cold table
-    Kokkos::View<double **, grace::default_execution_space> cold_tables("eos_cold_table") ;
-    Kokkos::View<double *, grace::default_execution_space> cold_table_rho("eos_cold_table_log_rho") ;
+    Kokkos::View<double **, grace::default_execution_space> cold_tables("eos_cold_table", 0, 0) ;
+    Kokkos::View<double *, grace::default_execution_space> cold_table_rho("eos_cold_table_log_rho", 0) ;
     double cold_energy_shift, cold_baryon_mass ;
     GRACE_INFO("Reading cold table {}", cold_tab_fname) ;
     read_cold_table(
@@ -995,8 +995,8 @@ grace::tabulated_cold_eos_t read_tabulated_cold_eos(std::string const& cold_tab_
 {
     using namespace grace ;
 
-    Kokkos::View<double **, grace::default_execution_space> cold_tables   ("eos_cold_table") ;
-    Kokkos::View<double  *, grace::default_execution_space> cold_table_rho("eos_cold_table_log_rho") ;
+    Kokkos::View<double **, grace::default_execution_space> cold_tables   ("eos_cold_table", 0, 0) ;
+    Kokkos::View<double  *, grace::default_execution_space> cold_table_rho("eos_cold_table_log_rho", 0) ;
     double cold_energy_shift, cold_baryon_mass ;
     GRACE_INFO("Reading tabulated cold EOS from {}", cold_tab_fname) ;
     read_cold_table(
