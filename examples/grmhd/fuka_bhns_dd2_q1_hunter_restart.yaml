@@ -1,0 +1,290 @@
+# BHNS, DD2, q = 1 (Q100.S00): short restart of the existing GRACE run on hunter with the apparent-horizon
+# finder, to test the horizon and quasi-local measures and the angular-momentum bookkeeping.
+#
+# Existing run : /lustre/hpe/ws13/ws13.a/ws/xfpmiler-BHNS/BHNS/Q100.S00   (GRACE main 4db9d89, 2026-05-29)
+#                finest spacing 0.125, dt = 0.025; trackers merged at t = 7798.5
+# Restart from : its latest checkpoint, iteration 344899, t = 8622.475 (824 M after the merger)
+# Run folder   : /lustre/hpe/ws13/ws13.a/ws/xfpmiler-BHNS/BHNS/Q100.S00_AH_test
+#                checkpoints/ there holds links to checkpoint_data_344899.h5 and checkpoint_grid_344899.bin only
+# Code         : apparent-horizon-finder. The results quoted below are from e888624, built in
+#                xfpmiler-BHNS/grace-ah-e888624 with the old build's options, with l_max 12 and 20; the
+#                co_tracker line of the horizon needs eef38d7 or later.
+#
+# This is that run's bhns.yaml; every change is marked "AH test":
+#   - name
+#   - IO: no plane output
+#   - evolution: 8 M (320 steps) instead of the walltime limit; takes 6 minutes on 8 nodes
+#   - checkpoints: none written
+#   - apparent_horizon: new
+# The grid, EOS, gauge and matter settings stay as they are: the checkpoint was written with them.
+#
+# The checkpoint holds no horizon, so the search starts from the sphere given below. Centre: minimum of the
+# lapse in the old run's xy-plane output at t = 8620, which is the BH tracker to 0.01. Radius: the proper
+# equatorial circumference in that output equals FIL's final value (33.17 = 4 pi x 2.639) at coordinate
+# radius 1.81, and FIL's horizon has polar / equatorial radius 0.82, so the mean is about 1.7.
+name: "grace_bhns_ah_test"               # AH test
+
+amr: {
+  npoints_block_x: 32,
+  npoints_block_y: 32,
+  npoints_block_z: 32,
+  xmin: -1024.0,
+  xmax: 1024.0,
+  ymin: -1024.0,
+  ymax: 1024.0,
+  zmin: 0.0,
+  zmax: 1024.0,
+
+  n_ghostzones: 4,
+  initial_refinement_level: 2,
+  max_refinement_level: 8,
+
+  n_fmr_boxes: 4,
+  fmr_boxes: [
+    {
+      target_level_delta: 1,
+      x_min: -512, x_max: 512,
+      y_min: -512, y_max: 512,
+      z_min: 0,    z_max: 512
+    },
+    {
+      target_level_delta: 2,
+      x_min: -256, x_max: 256,
+      y_min: -256, y_max: 256,
+      z_min: 0,    z_max: 256
+    },
+    {
+      target_level_delta: 3,
+      x_min: -128, x_max: 128,
+      y_min: -128, y_max: 128,
+      z_min: 0,    z_max: 128
+    },
+    {
+      target_level_delta: 4,
+      x_min: -96, x_max: 96,
+      y_min: -96, y_max: 96,
+      z_min: 0,   z_max: 96
+    }
+  ],
+
+  reflection_symmetries: {
+    x: false,
+    y: false,
+    z: true
+  },
+
+  regrid_every: 50,
+  regrid_at_preinitial: true,
+  preinitial_regrid_depth: 2,
+
+  refinement_criterion: "binary_tracker",
+
+  binary_tracker_amr_criterion: {
+    compact_object_1_refine_radius_factor: 1.5,  # NS: refine within 1.5*8 = 12 M
+    compact_object_2_refine_radius_factor: 3.0,  # BH: refine within 3.0*2 = 6 M
+    compact_object_1_coarsen_radius_factor: 3.0,
+    compact_object_2_coarsen_radius_factor: 6.0,
+    post_merger_refine_radius: 32,
+    post_merger_coarsen_radius: 48
+  }
+}
+
+IO: {
+  plane_surface_output_cell_variables: ["metric", "hydro", "cons"],
+  plane_surface_output_every: -1,        # AH test: was 100
+
+  sphere_surface_output_every: -1,
+
+  info_output_every: 2,
+  info_output_max_reductions: ["rho", "temperature", "ye"],
+  info_output_min_reductions: ["alp", "ye"],
+  info_output_norm2_reductions: ["z4c_H", "z4c_M", "z4c_Gamma", "z4c_theta", "z4c_Khat", "z4c_Bdriver"],
+
+  scalar_output_every: 10,
+  scalar_output_minmax: ["metric", "hydro"],
+  scalar_output_norm2: ["z4c_H"],
+  scalar_output_integral: ["dens"],
+
+  output_use_hdf5: true,
+  hdf5_compression_level: 0,
+  hdf5_chunk_size: 8192,
+  output_extra_quantities: true,
+
+  diagnostic_output_every: 1
+}
+
+system: {
+  console_log_level: "info",
+  file_log_level: "trace",
+  n_device_streams: 4,
+  flush_logs_based_on_severity: true,
+  flush_severity_level: "info"
+}
+
+evolution: {
+  time_stepper: "rk3",
+  cfl_factor: 0.2,
+  # AH test: 8 M = 320 steps from the checkpoint. Was: final_walltime 23.5, termination_condition "walltime".
+  final_time: 8630.475,
+  termination_condition: "time"
+}
+
+grmhd: {
+  id_type: "fuka",
+
+  fuka: {
+    filename: "BHNS_ECC_RED.dd2.32.4.0.0.2.7.q1.0.2.13",
+    id_dir: "/zhome/projects/groups/xfp44203/common/fuka-id/Camilloni/XR_Q100.S00/",
+    fuka_id_type: "BHNS",
+    set_shift_to_zero: true
+  },
+
+  atmosphere: {
+    temp_fl: 1e-1,
+    rho_fl: 1e-14
+  },
+
+  excision: {
+    excision_criterion: "lapse",
+    excision_lapse: 0.05
+  },
+
+  c2p: {
+    tolerance: 1e-10,
+    max_lorentz: 50,
+    use_c2p_entropy_backup: true
+  },
+
+  B_field_initialization: "from_Avec",
+
+  Avec_ID: {
+    cutoff_var: "press",
+    cutoff_fact: 0.04,
+    A_n: 2,
+    Bmax_target: 1.197285252143398e-05,
+    is_binary: false,
+    x_c_1: -16.20083,   # NS center
+    radius_1: 8,
+    radius_2: 2
+  }
+}
+
+z4c: {
+  eps_diss: 0.1,
+  eta: 0.5,               # was 0.75
+  eta_damp_radius: 50,
+  kappa_1: 0.05,          # was default 0.02; Antelope Frankfurt uses 0.05
+  kappa_damp_radius: 50,  # was default inf; matches Antelope
+  theta_damp_radius: -1,  # was 40; Antelope turns this off
+  chi_floor: 1e-6,
+}
+
+
+eos: {
+  eos_type: "tabulated",
+
+  tabulated_eos: {
+    table_filename: "/zhome/projects/groups/xfp44203/common/EOS/scollapse/dd2/Hempel_DD2EOS_rho234_temp180_ye60_version_1.1_20120817.h5",
+    table_format: "stellarcollapse",
+    cold_table_filename: "/zhome/projects/groups/xfp44203/common/EOS/scollapse/dd2/cold_dd2_v2.grace",
+    baryon_mass: "m_n",
+
+  },
+
+  eps_maximum: 1.e+05
+}
+
+checkpoints: {
+  checkpoint_at_startup: false,
+  checkpoint_at_termination: false,      # AH test: was true; nothing is to be continued from this run
+  walltime_interval: 6,
+}
+
+nan_check: {
+  enabled: true,
+  check_before_first_step: true,
+  check_every: 100,   # reduced from 10 to limit overhead in long production run
+  action: abort,
+}
+
+spherical_surfaces: {
+  n_surfaces: 3,
+
+  spherical_detectors: [
+    { name: "GW_1",          radius: 300, resolution: 91 },
+    { name: "GW_2",          radius: 500, resolution: 91 },
+    { name: "mass_outflows", radius: 750, resolution: 91 }
+  ]
+}
+
+gw_integrals: {
+  detector_names: ["GW_1", "GW_2"]
+}
+
+outflows: {
+  detector_names: ["GW_1", "GW_2", "mass_outflows"]
+}
+
+co_tracker: {
+  n_cos: 2,
+  update_every: 1,
+  merge_distance: 8,
+
+  cos: [
+    {
+      kind: "ns",
+      name: "ns_1",
+      x_i: -16.20083,
+      radius: 8.0
+   },
+    {
+      kind: "bh",
+      name: "bh_1",
+      x_i: 16.19917,
+      radius: 2.0
+    }
+  ]
+}
+
+mhd_diagnostics: {
+  compute_energy_every: 2,
+  compute_other_diagnostics_every: 2
+}
+
+# AH test: this section is new. The matter integrals above (mhd_diagnostics, every 2 steps) need no change:
+# with the finder on they leave out the inside of the horizon and write grmhd_bound_mass.dat,
+# grmhd_angular_momentum.dat (about the origin), grmhd_linear_momentum.dat and, about the hole,
+# grmhd_angular_momentum_bh.dat next to grmhd_diagnostics.dat.
+
+# Result on hunter, 2026-12-10 (8 M, 33 finds, 7 minutes on 8 nodes): horizon mass 2.6092, spin 0.8384, the same
+# to 1e-5 with l_max 12 and 20. The fluxes are not the same: the inflow at the horizon is a sheet one cell
+# thick at the equator, and mdot comes out as 1.18e-6 with l_max 12 and 0.71e-6 with l_max 20, against 1.04e-6
+# from the change of the mass outside the horizon. The ratios ldot/mdot and edot/mdot agree between the two.
+
+apparent_horizon: {
+  n_horizons: 1,
+  find_every: 10,                        # 0.25 M, so that the fluxes through the horizon can be integrated in time
+  verbose: false,
+  output_shape: true,
+  shape_output_every: 200,               # 5 M
+  compute_fluxes: true,                  # mdot, edot, ldot, EM fluxes and phi_B on the horizon itself
+  horizons: [
+    {
+      name: "bh",
+      l_max: 10,                         # mass and spin of a Kerr hole with chi 0.84 to 4e-7 in the basis (8: 6e-6, 12: 4e-9); the horizon fluxes depend on it more
+      initial_radius: 1.7,
+      center_x: -1.187, center_y: 0.669, center_z: 0.0,
+      # Tight, so that the surface is solved for again at every find. With a loose value (5e-4 in the first
+      # test) the old surface is kept for as long as its residual stays below it, here 3 M at a time, and
+      # mass and spin come out as a sawtooth. One Newton step per find costs 0.1 s on 8 nodes.
+      tolerance: 1.0e-10,
+      max_iterations: 30,
+      max_relative_step: 0.1,
+      converged_accept: 1.0e-2,
+      track_center: true,
+      co_tracker: "bh_1",                  # before each find the surface is moved by as far as this tracked position has travelled since the last one
+      find_every: -1,
+      enabled: true
+    }
+  ]
+}
