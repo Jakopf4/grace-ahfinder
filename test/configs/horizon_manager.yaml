@@ -69,6 +69,16 @@ checkpoints: {
   checkpoint_at_termination: false
 }
 
+# One tracked position, at the hole, for "AH" to be tied to. Nothing in the test
+# advances it: the case that needs it to have moved stages that by hand.
+co_tracker: {
+  n_cos: 1,
+  update_every: 1,
+  cos: [
+    { kind: "bh", name: "hole", x_i: 0.0, y_i: 0.0, z_i: 0.0, radius: 2.0 }
+  ]
+}
+
 # Two independent horizons.  "AH" is the real one (the hole at the origin);
 # "AH_offgrid" is deliberately placed where no horizon exists, to check that one
 # failing search does not disturb the other.  A detector tracks "AH".
@@ -95,6 +105,7 @@ apparent_horizon: {
       max_iterations: 40,
       max_relative_step: 0.1,
       track_center: true,
+      co_tracker: "hole",
       find_every: -1,
       enabled: true
     },

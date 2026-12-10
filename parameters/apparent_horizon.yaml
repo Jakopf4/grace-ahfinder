@@ -135,8 +135,8 @@ apparent_horizon:
     type: bool
     default: false
     description: >
-      Extrapolate each horizon's origin one find-interval forward before
-      searching, from the last two located centroids.
+      Move each horizon's surface one find-interval forward before searching,
+      by the displacement between the last two located centroids.
 
       A warm start is only worth anything if the surface still sits near the
       horizon, and for a hole moving a good fraction of its own radius between
@@ -147,7 +147,10 @@ apparent_horizon:
 
       Off by default, as it is in AHFinderDirect: a bad prediction costs
       iterations rather than saving them.  Turn it on for a binary whose holes
-      move appreciably between finds.
+      move appreciably between finds.  A horizon with a co_tracker entry of its
+      own (see horizons.co_tracker) does not need it: its surface is moved by
+      the distance that entry has travelled, which is measured and not
+      extrapolated, and this switch is then ignored for that horizon.
 
       Note this affects only where the *search* starts.  The excised region is
       never predicted forward -- see excision_horizon_factor.
@@ -284,6 +287,21 @@ apparent_horizon:
         description: >
           Move the surface origin to the centroid of the previously found
           horizon, so the surface follows a moving black hole.
+
+      co_tracker:
+        type: string
+        default: ""
+        description: >
+          Name of the co_tracker entry (co_tracker.cos) that follows this hole;
+          empty for none.  That position is moved every step with the shift,
+          so between two finds it travels as far as the hole does.  Before each
+          search the surface is moved by the distance the entry has travelled
+          since the last successful find, so the search starts on the hole and
+          not where the hole was one interval ago.  A displacement beyond half
+          the horizon's inscribed radius is not followed.
+
+          Like predict_origin_movement this affects only where the search
+          starts; the excised region is never moved ahead of a find.
 
       find_every:
         type: int

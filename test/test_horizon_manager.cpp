@@ -927,6 +927,103 @@ TEST_CASE("Origin prediction follows motion but refuses a jump",
     mgr.find_now(i);
 }
 
+TEST_CASE("Only a displacement well inside the horizon counts as motion",
+          "[horizon_manager]") {
+    using grace::detail::is_plausible_motion;
+    double const r_in = 2.0;
+    REQUIRE(is_plausible_motion({0.3, -0.2, 0.1}, r_in));
+    REQUIRE(is_plausible_motion({0.0, 0.0, 0.49 * r_in}, r_in));
+    // Half the inscribed radius is where motion ends and a jump begins.
+    REQUIRE_FALSE(is_plausible_motion({0.0, 0.51 * r_in, 0.0}, r_in));
+    REQUIRE_FALSE(is_plausible_motion({5.0 * r_in, 0.0, 0.0}, r_in));
+    // Nothing to follow, and nothing that can be followed.
+    REQUIRE_FALSE(is_plausible_motion({0.0, 0.0, 0.0}, r_in));
+    REQUIRE_FALSE(is_plausible_motion(
+        {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}, r_in));
+    REQUIRE_FALSE(is_plausible_motion({0.1, 0.0, 0.0}, 0.0));
+}
+
+TEST_CASE("A surface tied to a tracker is carried along with the hole",
+          "[horizon_manager]") {
+    // Between two finds the hole moves and the stored surface does not, so the
+    // search starts off by that distance. A horizon tied to a co_tracker entry
+    // has its surface moved first, by as far as that entry has travelled.
+    //
+    // The hole on this grid stands still, so the motion is staged the other
+    // way round: the surface as found is put back by `step`, as if it had been
+    // found one interval ago, and so is the position the tracker is remembered
+    // at. Carried forward by the tracker's displacement, the surface lands on
+    // the horizon again.
+    auto& mgr = horizon_manager::get();
+    int const i = mgr.index_of("AH");
+    auto& e = mgr.get(i);
+    REQUIRE(e.co_tracker == "hole");
+
+    REQUIRE(mgr.find_now(i).found);
+    REQUIRE(e.has_tracker_at_last_good);
+    strahlkoerper_t const found = e.surface;
+    auto const tracker_now      = e.tracker_at_last_good;
+    double const r_in           = e.last_good.min_radius;
+
+    // 0.27, about a seventh of the horizon radius: well inside the guard, far
+    // enough that the search has real work to do from the unmoved surface.
+    std::array<double,3> const step{ 0.2, -0.15, 0.1 };
+    REQUIRE(grace::detail::is_plausible_motion(step, r_in));
+
+    struct outcome_t { bool predicted; std::array<double,3> shift; horizon_result_t r; };
+    auto search_after_the_hole_moved = [&](std::array<double,3> const& moved,
+                                           bool tied) {
+        e.surface = found;
+        auto c = found.centre();
+        for (int d = 0; d < 3; ++d) c[d] -= step[d];
+        e.surface.set_centre(c);
+        e.ever_found        = true;
+        e.has_prev_centroid = false;        // leave the centroid history out of it
+        e.has_tracker_at_last_good = tied;
+        for (int d = 0; d < 3; ++d)
+            e.tracker_at_last_good[d] = tracker_now[d] - moved[d];
+
+        outcome_t o{};
+        o.predicted = mgr.predicted_displacement(e, o.shift);
+        o.r         = mgr.find_now(i);
+        return o;
+    };
+
+    // Not tied: the search starts where the hole was.
+    auto const unmoved = search_after_the_hole_moved(step, false);
+    REQUIRE_FALSE(unmoved.predicted);
+    REQUIRE(unmoved.r.found);
+    REQUIRE(unmoved.r.iterations >= 1);
+
+    // Tied: the surface is moved by what the tracker reports, and the search
+    // starts on the horizon it was found on.
+    auto const carried = search_after_the_hole_moved(step, true);
+    REQUIRE(carried.predicted);
+    for (int d = 0; d < 3; ++d)
+        REQUIRE_THAT(carried.shift[d], Catch::Matchers::WithinAbs(step[d], 1e-14));
+    REQUIRE(carried.r.found);
+    INFO("iterations: " << unmoved.r.iterations << " from the unmoved surface, "
+         << carried.r.iterations << " from the carried one");
+    REQUIRE(carried.r.iterations < unmoved.r.iterations);
+    for (int d = 0; d < 3; ++d)
+        REQUIRE_THAT(carried.r.centroid[d],
+                     Catch::Matchers::WithinAbs(unmoved.r.centroid[d], 0.05));
+
+    // A tracker that reports a jump is not followed: the search starts from
+    // the surface where it was, exactly as if the horizon were not tied.
+    auto const jumped = search_after_the_hole_moved({5.0 * r_in, 0.0, 0.0}, true);
+    REQUIRE_FALSE(jumped.predicted);
+    REQUIRE(jumped.r.found);
+    REQUIRE(jumped.r.iterations == unmoved.r.iterations);
+
+    // The reference is taken again at every successful find.
+    REQUIRE(e.has_tracker_at_last_good);
+    for (int d = 0; d < 3; ++d)
+        REQUIRE(e.tracker_at_last_good[d] == tracker_now[d]);
+
+    e.surface = found;
+}
+
 TEST_CASE("last_good round-trips through its serialization",
           "[horizon_manager]") {
     // What the common-horizon trigger and the excision margin read back after a
@@ -939,6 +1036,8 @@ TEST_CASE("last_good round-trips through its serialization",
     REQUIRE(mgr.find_now(i).found);
     e.prev_centroid     = { 1.5, -2.5, 3.5 };
     e.has_prev_centroid = true;
+    e.tracker_at_last_good     = { 0.25, -0.75, 1.25 };
+    e.has_tracker_at_last_good = true;
 
     auto const buf    = mgr.serialize_last_good(i);
     auto const good   = e.last_good;
@@ -949,6 +1048,8 @@ TEST_CASE("last_good round-trips through its serialization",
     e.has_prev_centroid = false;
     e.last_good         = horizon_result_t{};
     e.prev_centroid     = {};
+    e.has_tracker_at_last_good = false;
+    e.tracker_at_last_good     = {};
 
     mgr.deserialize_last_good(i, buf);
 
@@ -957,6 +1058,10 @@ TEST_CASE("last_good round-trips through its serialization",
     REQUIRE(e.has_prev_centroid);
     REQUIRE(e.prev_centroid[0] == 1.5);
     REQUIRE(e.prev_centroid[2] == 3.5);
+    REQUIRE(e.has_tracker_at_last_good);
+    REQUIRE(e.tracker_at_last_good[0] == 0.25);
+    REQUIRE(e.tracker_at_last_good[1] == -0.75);
+    REQUIRE(e.tracker_at_last_good[2] == 1.25);
     for (int d = 0; d < 3; ++d) REQUIRE(e.last_good.centroid[d] == good.centroid[d]);
     REQUIRE(e.last_good.min_radius       == good.min_radius);
     REQUIRE(e.last_good.max_radius       == good.max_radius);
@@ -968,6 +1073,10 @@ TEST_CASE("last_good round-trips through its serialization",
     mgr.deserialize_last_good(i, truncated);
     REQUIRE(e.has_last_good);
     REQUIRE_FALSE(e.has_prev_centroid);
+    REQUIRE_FALSE(e.has_tracker_at_last_good);
+
+    // Leave the horizon as a find leaves it, for the cases that follow.
+    REQUIRE(mgr.find_now(i).found);
 }
 
 TEST_CASE("The horizon is found with every per-point field retained",

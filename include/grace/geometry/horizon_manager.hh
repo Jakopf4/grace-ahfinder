@@ -52,7 +52,9 @@
 #include <grace/utils/lifetime_tracker.hh>
 #include <grace/utils/singleton_holder.hh>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <cstddef>
 #include <memory>
@@ -112,12 +114,22 @@ struct horizon_entry_t {
     std::size_t      last_good_iteration = 0;
     bool             has_last_good = false;
     /// Centroid of the find *before* last_good, and whether there was one.
-    /// One interval of history is enough for both of its uses -- extrapolating
-    /// the origin forward, and measuring how far the hole travels between finds
-    /// so the excised region can be shrunk by that much. A longer history would
-    /// buy quadratic extrapolation, which the jump guard makes pointless.
+    /// One interval of history is enough for both of its uses -- carrying the
+    /// surface forward by it, and measuring how far the hole travels between
+    /// finds so the excised region can be shrunk by that much. A longer history
+    /// would buy quadratic extrapolation, which the jump guard makes pointless.
     std::array<double,3> prev_centroid{};
     bool                 has_prev_centroid = false;
+    /// Name of the co_tracker entry that follows this hole, or empty. Such an
+    /// entry is moved every step with the shift at its position, so between
+    /// two finds it has travelled as far as the hole has, and the surface is
+    /// carried along by that distance before the next search.
+    std::string          co_tracker;
+    /// Where that entry was at the last successful find, and whether there is
+    /// such a position. Cleared by a failed search, as the surface it belongs
+    /// to is then replaced by the configured guess.
+    std::array<double,3> tracker_at_last_good{};
+    bool                 has_tracker_at_last_good = false;
     /// Collocation points of the previous successful find and the time it was
     /// made at: the flux integrals difference the surface against them to get
     /// the horizon's coordinate velocity. Only meaningful between consecutive
@@ -240,6 +252,21 @@ inline std::string resolve_parents(std::string const& name,
     return {};
 }
 
+/// Whether `d` can be the distance a hole travelled between two finds, given
+/// the radius of the sphere inscribed in its horizon.
+///
+/// A displacement comparable to the horizon itself is a jump -- a regrid, a
+/// re-seed, a bad find, a tracker that has lost its hole -- not motion, and a
+/// surface carried along by it would be thrown off the hole entirely. A zero
+/// or non-finite one leaves nothing to do.
+inline bool is_plausible_motion(std::array<double,3> const& d,
+                                double inscribed_radius)
+{
+    double const step = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    return std::isfinite(step) && step > 0.0
+        && step < 0.5 * std::max(inscribed_radius, 1e-30);
+}
+
 }  // namespace detail
 
 class horizon_manager_impl_t {
@@ -279,6 +306,18 @@ public:
     /// Exposed so a test can drive the transition with a chosen lapse.
     bool maybe_activate_on_lapse(int i, double alp_min);
 
+    /// How far horizon `e` is expected to have moved since it was last found.
+    ///
+    /// From the co_tracker entry tied to it when there is one: that position is
+    /// integrated every step, so the estimate is of the motion that happened.
+    /// Otherwise, with `predict_origin_movement`, the displacement between the
+    /// last two finds, which assumes the next interval repeats the last one.
+    ///
+    /// @return false, leaving `d` untouched, when there is no estimate or it
+    ///         fails `detail::is_plausible_motion()`.
+    bool predicted_displacement(horizon_entry_t const& e,
+                                std::array<double,3>& d) const;
+
     /// Hand the located horizons to the matter excision as a set of inscribed
     /// spheres. A no-op unless grmhd.excision.excision_criterion is "horizon".
     /// Called at the end of find_and_write(); exposed so a test can check the
@@ -286,10 +325,11 @@ public:
     void publish_excision_region();
 
     /// Flat buffer of the last *successful* result, plus the previous
-    /// centroid.
+    /// centroid and the tracker's position at that find.
     ///
     /// Only the fields the manager actually reads back: the common-horizon
-    /// trigger and seed, and the motion estimate the excision margin uses.
+    /// trigger and seed, the motion estimate the excision margin uses, and
+    /// the reference the surface is carried along from.
     /// Kept next to the code that consumes them rather than spelled out in the
     /// checkpoint writer, so the two cannot drift apart. Read is
     /// length-tolerant, so a checkpoint written before a field was added loads
@@ -299,6 +339,11 @@ public:
 
 
 private:
+    /// Position of the co_tracker entry tied to horizon `e`. False if it has
+    /// none.
+    bool tracker_location(horizon_entry_t const& e,
+                          std::array<double,3>& x) const;
+
     /// Seed a common horizon's surface from its parents' current shapes.
     void seed_common_from_parents(horizon_entry_t& e);
 

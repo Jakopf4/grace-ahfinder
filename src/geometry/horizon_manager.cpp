@@ -29,6 +29,7 @@
 #include <grace/IO/spherical_surface_helpers.hh>
 #include <grace/IO/horizon_shape_output.hh>
 #include <grace/IO/surface_shape_output.hh>
+#include <grace/IO/diagnostics/co_tracker.hh>
 #include <grace/config/config_parser.hh>
 #include <grace/errors/assert.hh>
 #include <grace/parallel/mpi_wrappers.hh>
@@ -124,6 +125,23 @@ horizon_manager_impl_t::horizon_manager_impl_t() {
         int const per = h["find_every"].as<int>();
         entry->find_every   = (per >= 0) ? per : _find_every;
         entry->track_centre = h["track_center"].as<bool>();
+        entry->co_tracker   = h["co_tracker"].as<std::string>();
+        if (!entry->co_tracker.empty()) {
+            // The tracker list is built before this manager, so a name that
+            // is not in it is a mistake in the parfile, and one that is never
+            // moved would silently predict no motion at all.
+            auto const& trackers = grace::co_tracker::get();
+            bool known = false;
+            for (int k = 0; k < trackers.get_n_cos(); ++k)
+                known = known || trackers.get(k)->get_name() == entry->co_tracker;
+            if (!known)
+                ERROR("apparent_horizon: horizon " << name << " names co_tracker "
+                      << entry->co_tracker << ", which is not in co_tracker.cos");
+            if (!trackers.is_active())
+                ERROR("apparent_horizon: horizon " << name << " follows co_tracker "
+                      << entry->co_tracker << ", but co_tracker.update_every is "
+                         "not positive, so that position never moves");
+        }
         entry->enabled      = h["enabled"].as<bool>();
 
         auto const role = h["role"].as<std::string>();
@@ -522,6 +540,57 @@ void horizon_manager_impl_t::record_outcome(horizon_entry_t& e, bool found) {
 // Searching
 //---------------------------------------------------------------------------
 
+bool horizon_manager_impl_t::tracker_location(horizon_entry_t const& e,
+                                              std::array<double,3>& x) const
+{
+    if (e.co_tracker.empty()) return false;
+    auto const& trackers = grace::co_tracker::get();
+    for (int k = 0; k < trackers.get_n_cos(); ++k) {
+        if (trackers.get(k)->get_name() == e.co_tracker) {
+            // Broadcast from the rank that owns the point, so every rank holds
+            // the same bits and the collective search stays in lockstep.
+            x = trackers.get(k)->get_loc();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool horizon_manager_impl_t::predicted_displacement(horizon_entry_t const& e,
+                                                    std::array<double,3>& d) const
+{
+    if (!e.has_last_good) return false;
+
+    std::array<double,3> step{};
+    std::array<double,3> x{};
+    bool const tracked = e.has_tracker_at_last_good && tracker_location(e, x);
+    if (tracked) {
+        for (int k = 0; k < 3; ++k) step[k] = x[k] - e.tracker_at_last_good[k];
+    } else if (_predict_origin && e.has_prev_centroid) {
+        for (int k = 0; k < 3; ++k)
+            step[k] = e.last_good.centroid[k] - e.prev_centroid[k];
+    } else {
+        return false;
+    }
+
+    if (!detail::is_plausible_motion(step, e.last_good.min_radius)) {
+        // A tracker is expected to follow its hole, so one that has gone
+        // further than the guard allows is worth a line. Two centroids that
+        // far apart are an ordinary jump -- a regrid, a re-seed, a bad find --
+        // and need none.
+        double const len = std::sqrt(step[0] * step[0] + step[1] * step[1]
+                                     + step[2] * step[2]);
+        if (tracked && len > 0.0 && parallel::mpi_comm_rank() == 0)
+            GRACE_WARN("AH [{}]: co_tracker {} moved by {:.3g} since the last "
+                       "find, more than half the horizon's inscribed radius "
+                       "{:.3g}; searching from where the surface was.",
+                       e.name, e.co_tracker, len, e.last_good.min_radius);
+        return false;
+    }
+    d = step;
+    return true;
+}
+
 horizon_result_t horizon_manager_impl_t::find_now(int i) {
     auto& e = *_horizons[i];
 
@@ -537,30 +606,19 @@ horizon_result_t horizon_manager_impl_t::find_now(int i) {
         }
     }
 
-    // Extrapolate the origin one find-interval forward before searching. The
-    // warm start is only worth anything if the surface still sits near the
-    // horizon, and for a hole moving a good fraction of its own radius between
-    // finds it does not. AHFinderDirect calls this predict_origin_movement and
-    // leaves it off by default; so do we, because a bad prediction costs
-    // iterations rather than saving them.
-    if (_predict_origin && e.ever_found && e.has_prev_centroid) {
-        auto const& c = e.last_good.centroid;
-        double step2 = 0.0;
-        std::array<double,3> pred{};
-        for (int d = 0; d < 3; ++d) {
-            double const v = c[d] - e.prev_centroid[d];
-            step2 += v * v;
-            pred[d] = c[d] + v;
-        }
-        // A displacement comparable to the horizon itself is a jump -- a
-        // regrid, a re-seed, or a bad find -- not motion. Following it would
-        // throw the surface off the hole entirely.
-        double const step = std::sqrt(step2);
-        if (step > 0.0 && step < 0.5 * std::max(e.last_good.min_radius, 1e-30)) {
-            if (!e.surface.recentre(pred))
-                GRACE_WARN("AH [{}]: predicted origin lies outside the surface; "
-                           "searching from the current one.", e.name);
-        }
+    // Carry the surface along with the hole before searching. The stored
+    // surface sits where the horizon was at the last find, so the search
+    // starts off by however far the hole has moved since; moved by that
+    // distance, only the change of shape is left to solve for.
+    //
+    // set_centre(), not recentre(): the latter moves the origin and leaves the
+    // surface where it was, which changes nothing about where the search
+    // starts. Here the surface itself has to move.
+    std::array<double,3> shift{};
+    if (e.ever_found && predicted_displacement(e, shift)) {
+        auto c = e.surface.centre();
+        for (int d = 0; d < 3; ++d) c[d] += shift[d];
+        e.surface.set_centre(c);
     }
 
     geometry_provider_t geom = [this](auto const& pts, auto& out) {
@@ -586,6 +644,7 @@ horizon_result_t horizon_manager_impl_t::find_now(int i) {
         e.last_good   = e.last;
         e.last_good_iteration = grace::runtime::get().iteration();
         e.has_last_good = true;
+        e.has_tracker_at_last_good = tracker_location(e, e.tracker_at_last_good);
 
         compute_fluxes(e);
         // recentre(), not set_centre(): the latter keeps h as the radius about
@@ -605,6 +664,7 @@ horizon_result_t horizon_manager_impl_t::find_now(int i) {
         // is not a continuation of the last one and must not be differenced
         // against it.
         e.has_flux_prev = false;
+        e.has_tracker_at_last_good = false;
     }
 
     record_outcome(e, e.last.found);
@@ -937,7 +997,10 @@ std::vector<double> horizon_manager_impl_t::serialize_last_good(int i) const {
              g.min_radius, g.max_radius, g.mean_radius,
              g.irreducible_mass,
              e.has_prev_centroid ? 1.0 : 0.0,
-             e.prev_centroid[0], e.prev_centroid[1], e.prev_centroid[2] };
+             e.prev_centroid[0], e.prev_centroid[1], e.prev_centroid[2],
+             e.has_tracker_at_last_good ? 1.0 : 0.0,
+             e.tracker_at_last_good[0], e.tracker_at_last_good[1],
+             e.tracker_at_last_good[2] };
 }
 
 void horizon_manager_impl_t::deserialize_last_good(int i,
@@ -961,6 +1024,11 @@ void horizon_manager_impl_t::deserialize_last_good(int i,
 
     e.has_prev_centroid = at(9, 0.0) != 0.0;
     e.prev_centroid     = { at(10, 0.0), at(11, 0.0), at(12, 0.0) };
+
+    // Only for a horizon that is tied to a tracker now: the parfile may have
+    // gained or lost the link since the checkpoint was written.
+    e.has_tracker_at_last_good = !e.co_tracker.empty() && at(13, 0.0) != 0.0;
+    e.tracker_at_last_good     = { at(14, 0.0), at(15, 0.0), at(16, 0.0) };
 }
 
 bool horizon_manager_impl_t::deserialize_horizon(int i,
