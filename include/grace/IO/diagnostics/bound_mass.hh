@@ -49,6 +49,10 @@
  * Without the horizon finder nothing is known to be inside a hole and nothing
  * is left out on that account.
  *
+ * All of it can also be integrated inside a sphere about the coordinate
+ * origin only, which tells the disk around a remnant from the matter that is
+ * already far out.
+ *
  * @copyright This file is part of GRACE.
  * GRACE is an evolution framework that uses Finite Difference
  * methods to simulate relativistic spacetimes and plasmas
@@ -93,6 +97,7 @@
 #include <Kokkos_Core.hpp>
 
 #include <array>
+#include <limits>
 #include <vector>
 
 namespace grace {
@@ -218,10 +223,16 @@ inline horizon_interiors_t interiors_of_found_horizons()
  *                      of its electron fraction, for the Bernoulli criterion:
  *                      `on_device(grace::eos::get().enthalpy_at_infinity())`.
  * @param holes         regions to leave out as accreted.
+ * @param radius        only cells whose centre is within this distance of the
+ *                      coordinate origin are counted, in every sum, `total`
+ *                      included. Infinite, the default, for the whole grid.
+ *                      The sphere is its own mirror image, so the factors for
+ *                      the reflection symmetries are the same.
  */
 inline matter_integrals_t integrate_matter(double rho_threshold,
                                             enthalpy_at_infinity_device_t const& h_inf,
-                                            horizon_interiors_t const& holes)
+                                            horizon_interiors_t const& holes,
+                                            double radius = std::numeric_limits<double>::infinity())
 {
     DECLARE_GRID_EXTENTS ;
 
@@ -243,6 +254,8 @@ inline matter_integrals_t integrate_matter(double rho_threshold,
     // One array per quantity, indexed by the class of matter.
     static constexpr int N_QUANTITIES = 7 ;
     sums_t mass, px, py, pz, jx, jy, jz ;
+    // Infinite for the whole grid: no cell is then further out than this.
+    double const radius2 = radius * radius ;
 
     // The tile is set by hand because of the size of what is reduced. On a GPU
     // the reduction runs in blocks of one tile and keeps one copy of the
@@ -268,6 +281,10 @@ inline matter_integrals_t integrate_matter(double rho_threshold,
                       sums_t& m_loc,
                       sums_t& px_loc, sums_t& py_loc, sums_t& pz_loc,
                       sums_t& jx_loc, sums_t& jy_loc, sums_t& jz_loc) {
+            double xyz[3] ;
+            dc.get_physical_coordinates(i,j,k,q,xyz) ;
+            if ( xyz[0]*xyz[0] + xyz[1]*xyz[1] + xyz[2]*xyz[2] > radius2 ) return ;
+
             double const dV = dx(0,q) * dx(1,q) * dx(2,q) ;
             // DENS and S_i are densitised: sqrt(gamma) W rho, sqrt(gamma) alpha T^t_i.
             double const dm = state(i,j,k,DENS_,q) * dV ;
@@ -275,8 +292,6 @@ inline matter_integrals_t integrate_matter(double rho_threshold,
             double const sy = state(i,j,k,SY_,q) * dV ;
             double const sz = state(i,j,k,SZ_,q) * dV ;
 
-            double xyz[3] ;
-            dc.get_physical_coordinates(i,j,k,q,xyz) ;
             double const dj[3] = { xyz[1] * sz - xyz[2] * sy,
                                    xyz[2] * sx - xyz[0] * sz,
                                    xyz[0] * sy - xyz[1] * sx } ;

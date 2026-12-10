@@ -1146,6 +1146,12 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
     //
     // so that only the hot matter in x < 0 (h = 3 at rest, 3.6 in the outflow)
     // remains unbound; the cold outflow, which a geodesic lets go, does not.
+    //
+    // Last, the same integrals inside spheres about the origin: one that cuts
+    // through the refined box, the start of the outflow and the coarser cells
+    // around the box, one through the coarse grid and the tenuous part, and
+    // one that holds the whole grid. No cell centre lies on any of them, so
+    // which cells are inside does not hang on the last bit.
     auto& mgr = horizon_manager::get();
     int const i_ah = mgr.index_of("AH");
     REQUIRE(mgr.find_now(i_ah).found);
@@ -1176,6 +1182,11 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
     std::array<double,3> const centre{1.5, -0.7, 0.4};
     // Bernoulli-bound and -unbound mass with the threshold that depends on Y_e.
     double expected_ye_loc[2] = {0.0, 0.0};
+    // Every sum again for the cells inside each radius.
+    enum { N_RADII = 3 };
+    double const radii[N_RADII] = {3.0, 5.5, 20.0};
+    static double expected_in_loc[N_RADII][N_SUMS][N_EXPECTED];
+    for (auto& sphere : expected_in_loc) for (auto& cls : sphere) for (double& v : cls) v = 0.0;
 
     for (std::size_t q = 0; q < nq; ++q)
     for (std::size_t k = ngz; k < static_cast<std::size_t>(nz + ngz); ++k)
@@ -1216,7 +1227,13 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
                                        (y[1] * S[2] - y[2] * S[1]) * dV,
                                        (y[2] * S[0] - y[0] * S[2]) * dV,
                                        (y[0] * S[1] - y[1] * S[0]) * dV };
-        auto add = [&](int c) { for (int n = 0; n < N_EXPECTED; ++n) expected_loc[c][n] += d[n]; };
+        double const r2 = x[0]*x[0] + x[1]*x[1] + x[2]*x[2];
+        auto add = [&](int c) {
+            for (int n = 0; n < N_EXPECTED; ++n) expected_loc[c][n] += d[n];
+            for (int s = 0; s < N_RADII; ++s)
+                if (!(r2 > radii[s] * radii[s]))
+                    for (int n = 0; n < N_EXPECTED; ++n) expected_in_loc[s][c][n] += d[n];
+        };
         scale_loc[0] += std::fabs(d[1]) + std::fabs(d[2]) + std::fabs(d[3]);
         scale_loc[1] += std::fabs(d[4]) + std::fabs(d[5]) + std::fabs(d[6]);
 
@@ -1305,29 +1322,33 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
     // angular momentum about `centre` of each class, all three components.
     // The classes whose boundary is the horizon may differ by a cell there,
     // as above; the others are exact.
-    auto const about = angular_momentum_about(centre, all.J, all.P);
     double const lever = 1.0 + std::sqrt(centre[0]*centre[0] + centre[1]*centre[1] + centre[2]*centre[2]);
-    struct vector_t { char const* name; matter_vector_t const* v; int first; double exact, at_horizon; };
-    for (auto const& q : { vector_t{"J",            &all.J, 1, 1e-11 * j_scale,                     0.05},
-                           vector_t{"P",            &all.P, 4, 1e-11 * p_scale,                     0.05},
-                           vector_t{"J about centre", &about, 7, 1e-11 * (j_scale + lever * p_scale), 0.05 * lever} }) {
-        struct class_t { char const* name; std::array<double,3> matter_vector_t::* member; int c; bool at_horizon; };
-        for (auto const& cls : { class_t{"bound_geo",       &matter_vector_t::bound_geo,       BOUND_GEO,       true},
-                                 class_t{"unbound_geo",     &matter_vector_t::unbound_geo,     UNBOUND_GEO,     false},
-                                 class_t{"bound_bern",      &matter_vector_t::bound_bern,      BOUND_BERN,      true},
-                                 class_t{"unbound_bern",    &matter_vector_t::unbound_bern,    UNBOUND_BERN,    true},
-                                 class_t{"in_horizon",      &matter_vector_t::in_horizon,      IN_HORIZON,      true},
-                                 class_t{"above_threshold", &matter_vector_t::above_threshold, ABOVE_THRESHOLD, false},
-                                 class_t{"total",           &matter_vector_t::total,           TOTAL,           false} }) {
-            for (int a = 0; a < 3; ++a) {
-                double const value = (q.v->*cls.member)[a];
-                INFO(q.name << " of " << cls.name << ", component " << a << ": " << value
-                     << " (expected " << expected_all[cls.c][q.first + a] << ")");
-                REQUIRE_THAT(value, Catch::Matchers::WithinAbs(
-                    expected_all[cls.c][q.first + a], cls.at_horizon ? q.at_horizon : q.exact));
+    auto vectors_are = [&](matter_integrals_t const& found, double const (*expect)[N_EXPECTED]) {
+        auto const about = angular_momentum_about(centre, found.J, found.P);
+        struct vector_t { char const* name; matter_vector_t const* v; int first; double exact, at_horizon; };
+        for (auto const& q : { vector_t{"J",            &found.J, 1, 1e-11 * j_scale,                     0.05},
+                               vector_t{"P",            &found.P, 4, 1e-11 * p_scale,                     0.05},
+                               vector_t{"J about centre", &about, 7, 1e-11 * (j_scale + lever * p_scale), 0.05 * lever} }) {
+            struct class_t { char const* name; std::array<double,3> matter_vector_t::* member; int c; bool at_horizon; };
+            for (auto const& cls : { class_t{"bound_geo",       &matter_vector_t::bound_geo,       BOUND_GEO,       true},
+                                     class_t{"unbound_geo",     &matter_vector_t::unbound_geo,     UNBOUND_GEO,     false},
+                                     class_t{"bound_bern",      &matter_vector_t::bound_bern,      BOUND_BERN,      true},
+                                     class_t{"unbound_bern",    &matter_vector_t::unbound_bern,    UNBOUND_BERN,    true},
+                                     class_t{"in_horizon",      &matter_vector_t::in_horizon,      IN_HORIZON,      true},
+                                     class_t{"above_threshold", &matter_vector_t::above_threshold, ABOVE_THRESHOLD, false},
+                                     class_t{"total",           &matter_vector_t::total,           TOTAL,           false} }) {
+                for (int a = 0; a < 3; ++a) {
+                    double const value = (q.v->*cls.member)[a];
+                    INFO(q.name << " of " << cls.name << ", component " << a << ": " << value
+                         << " (expected " << expect[cls.c][q.first + a] << ")");
+                    REQUIRE_THAT(value, Catch::Matchers::WithinAbs(
+                        expect[cls.c][q.first + a], cls.at_horizon ? q.at_horizon : q.exact));
+                }
             }
         }
-    }
+    };
+    vectors_are(all, expected_all);
+    auto const about = angular_momentum_about(centre, all.J, all.P);
     // A change of centre that did nothing would not have passed: the two
     // angular momenta of the matter as a whole are far apart.
     for (int a = 0; a < 3; ++a)
@@ -1362,6 +1383,63 @@ TEST_CASE("Bound and unbound mass are integrated outside the horizon",
     REQUIRE_THAT(no_hole.bound_geo + no_hole.unbound_geo,
                  Catch::Matchers::WithinRel(expected[ABOVE_THRESHOLD], 1e-12));
     REQUIRE_THAT(no_hole.unbound_geo, Catch::Matchers::WithinRel(expected[UNBOUND_GEO], 1e-12));
+
+    // Inside a radius: every mass and every vector of every class against the
+    // sums over the cells whose centre is inside. The horizon is within all
+    // three spheres, so the classes that end at it carry the same few cells
+    // of doubt as on the whole grid, now as an absolute amount.
+    static double expected_in[N_RADII][N_SUMS][N_EXPECTED];
+    parallel::mpi_allreduce(&expected_in_loc[0][0][0], &expected_in[0][0][0],
+                            static_cast<int>(N_RADII) * static_cast<int>(N_SUMS)
+                            * static_cast<int>(N_EXPECTED), sc_MPI_SUM);
+    double const at_horizon = 1e-3 * expected[IN_HORIZON];
+    double mass_inside[N_RADII];
+    for (int s = 0; s < N_RADII; ++s) {
+        auto const in = integrate_matter(rho_threshold, h_one, interiors_of_found_horizons(), radii[s]);
+        auto const& e = expected_in[s];
+        INFO("inside radius " << radii[s] << ": total " << in.mass.total << " (expected " << e[TOTAL][0]
+             << "), bound_geo " << in.mass.bound_geo << " (expected " << e[BOUND_GEO][0] << ")");
+        REQUIRE_THAT(in.mass.total,           Catch::Matchers::WithinRel(e[TOTAL][0],           1e-12));
+        REQUIRE_THAT(in.mass.above_threshold, Catch::Matchers::WithinRel(e[ABOVE_THRESHOLD][0], 1e-12));
+        REQUIRE_THAT(in.mass.unbound_geo,     Catch::Matchers::WithinRel(e[UNBOUND_GEO][0],     1e-12));
+        REQUIRE_THAT(in.mass.in_horizon,   Catch::Matchers::WithinAbs(e[IN_HORIZON][0],   at_horizon));
+        REQUIRE_THAT(in.mass.bound_geo,    Catch::Matchers::WithinAbs(e[BOUND_GEO][0],    at_horizon));
+        REQUIRE_THAT(in.mass.bound_bern,   Catch::Matchers::WithinAbs(e[BOUND_BERN][0],   at_horizon));
+        REQUIRE_THAT(in.mass.unbound_bern, Catch::Matchers::WithinAbs(e[UNBOUND_BERN][0], at_horizon));
+        REQUIRE_THAT(in.mass.bound_geo + in.mass.unbound_geo + in.mass.in_horizon,
+                     Catch::Matchers::WithinRel(in.mass.above_threshold, 1e-12));
+        vectors_are(in, e);
+        mass_inside[s] = in.mass.total;
+
+        if (s + 1 == N_RADII) {
+            // The grid ends at 8 along each axis, its corners at 13.9: this
+            // sphere leaves nothing out, and gives the integrals of the whole
+            // grid.
+            REQUIRE_THAT(in.mass.total,        Catch::Matchers::WithinRel(m.total,        1e-12));
+            REQUIRE_THAT(in.mass.bound_bern,   Catch::Matchers::WithinRel(m.bound_bern,   1e-12));
+            REQUIRE_THAT(in.mass.unbound_bern, Catch::Matchers::WithinRel(m.unbound_bern, 1e-12));
+            for (int a = 0; a < 3; ++a) {
+                REQUIRE_THAT(in.J.total[a], Catch::Matchers::WithinAbs(all.J.total[a], 1e-11 * j_scale));
+                REQUIRE_THAT(in.P.total[a], Catch::Matchers::WithinAbs(all.P.total[a], 1e-11 * p_scale));
+            }
+        }
+    }
+    // The density is uniform, so the mass inside a sphere is the density times
+    // its volume, as well as cells make a sphere: the first one lies within
+    // the grid, and passes through cells of three sizes.
+    REQUIRE_THAT(mass_inside[0], Catch::Matchers::WithinRel(D0 * 4.0 / 3.0 * M_PI * 27.0, 0.05));
+    // Each sphere holds the one before, and none but the last holds everything.
+    REQUIRE(mass_inside[0] < mass_inside[1]);
+    REQUIRE(mass_inside[1] < mass_inside[2]);
+    // The second reaches the tenuous part of the grid, x > 4, which the first
+    // does not: only there do the mass above the threshold and all of it differ.
+    REQUIRE(expected_in[0][TOTAL][0] == expected_in[0][ABOVE_THRESHOLD][0]);
+    REQUIRE(expected_in[1][TOTAL][0] > 1.01 * expected_in[1][ABOVE_THRESHOLD][0]);
+    // A sphere that holds no cell centre holds nothing.
+    auto const none = integrate_matter(rho_threshold, h_one, interiors_of_found_horizons(), 0.01);
+    REQUIRE(none.mass.total == 0.0);
+    REQUIRE(none.mass.in_horizon == 0.0);
+    for (int a = 0; a < 3; ++a) REQUIRE(none.J.total[a] == 0.0);
 }
 
 //---------------------------------------------------------------------------

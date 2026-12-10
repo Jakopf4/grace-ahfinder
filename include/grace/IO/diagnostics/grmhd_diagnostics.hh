@@ -56,6 +56,7 @@
 #include <array>
 #include <initializer_list>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,14 @@ struct grmhd_diagnostics {
         fpath_angmom = bdir / "grmhd_angular_momentum.dat" ;
         fpath_linmom = bdir / "grmhd_linear_momentum.dat" ;
         basedir = bdir ;
+        for ( double const radius : get_param<std::vector<double>>("mhd_diagnostics", "integration_radii") ) {
+            std::ostringstream label ;
+            label << radius ;
+            for ( auto const& sphere : inside )
+                if ( sphere.label == label.str() )
+                    ERROR("mhd_diagnostics: integration_radii lists " << label.str() << " twice") ;
+            inside.push_back({ radius, label.str(), {} }) ;
+        }
     }
     //**************************************************************************************************
     void compute_and_write() {
@@ -102,14 +111,7 @@ struct grmhd_diagnostics {
         
         if ( !std::filesystem::exists(fpath_bound) and (proc == 0) and (out_every>0)) {
             std::ofstream outfile(fpath_bound.string());
-            outfile << std::scientific << std::setprecision(16) ;
-            outfile << std::left << std::setw(width) << "Iteration"
-                    << std::left << std::setw(width) << "Time"
-                    << std::left << std::setw(width) << "bound_geo"
-                    << std::left << std::setw(width) << "unbound_geo"
-                    << std::left << std::setw(width) << "bound_bern"
-                    << std::left << std::setw(width) << "unbound_bern"
-                    << std::left << std::setw(width) << "in_horizon" << '\n' ;
+            write_mass_header(outfile, false) ;
         }
         if ( !std::filesystem::exists(fpath_angmom) and (proc == 0) and (out_every>0)) {
             std::ofstream outfile(fpath_angmom.string());
@@ -120,7 +122,8 @@ struct grmhd_diagnostics {
             write_vector_header(outfile, "P") ;
         }
         // The files of the angular momentum about a horizon are started when
-        // the horizon is first found.
+        // the horizon is first found, and those of the integrals inside a
+        // radius at their first row.
 
         parallel::mpi_barrier() ; 
     }
@@ -135,9 +138,13 @@ struct grmhd_diagnostics {
         //                bound + unbound + in_horizon = disk_mass.
         //   linmom     : the linear momentum of each of those,
         //   angmom     : and their angular momentum about the origin.
-        auto const matter = integrate_matter(
-            disk_rho_thresh, on_device(grace::eos::get().enthalpy_at_infinity()),
-            interiors_of_found_horizons() ) ;
+        auto const h_inf  = on_device(grace::eos::get().enthalpy_at_infinity()) ;
+        auto const holes  = interiors_of_found_horizons() ;
+        auto const matter = integrate_matter(disk_rho_thresh, h_inf, holes) ;
+        // The same again inside each of the radii that are asked for, one
+        // sweep each.
+        for ( auto& sphere : inside )
+            sphere.matter = integrate_matter(disk_rho_thresh, h_inf, holes, sphere.radius) ;
         bound_mass = matter.mass ;
         linmom     = matter.P ;
         angmom     = matter.J ;
@@ -167,6 +174,32 @@ struct grmhd_diagnostics {
     //**************************************************************************************************
     private: 
     //**************************************************************************************************
+    // The file of the bound / unbound split: its header, ...
+    // `with_totals` adds the mass above the threshold and all of it, which for
+    // the whole grid are in grmhd_diagnostics.dat.
+    static void write_mass_header(std::ofstream& outfile, bool with_totals) {
+        static constexpr const size_t width = 20 ;
+        for ( char const* column : {"Iteration", "Time", "bound_geo", "unbound_geo",
+                                    "bound_bern", "unbound_bern", "in_horizon"} )
+            outfile << std::left << std::setw(width) << column ;
+        if ( with_totals )
+            for ( char const* column : {"disk_mass", "total_mass"} )
+                outfile << std::left << std::setw(width) << column ;
+        outfile << '\n' ;
+    }
+    // ... and one of its rows.
+    static void write_mass_row(std::ofstream& outfile, size_t iter, double time,
+                               rest_mass_t const& m, bool with_totals) {
+        outfile << std::scientific << std::setprecision(16) ;
+        outfile << std::left << iter << '\t' << std::left << time ;
+        for ( double const value : { m.bound_geo, m.unbound_geo, m.bound_bern,
+                                     m.unbound_bern, m.in_horizon } )
+            outfile << '\t' << std::left << value ;
+        if ( with_totals )
+            outfile << '\t' << std::left << m.above_threshold
+                    << '\t' << std::left << m.total ;
+        outfile << '\n' ;
+    }
     // A file with a vector for each class of matter: its header, where
     // `symbol` is J or P and `leading` are the columns that come first, ...
     static void write_vector_header(std::ofstream& outfile, char const* symbol,
@@ -210,14 +243,7 @@ struct grmhd_diagnostics {
                     << std::left << dM_outflux  << '\n' ;
 
             std::ofstream boundfile(fpath_bound.string(), std::ios::app) ;
-            boundfile << std::scientific << std::setprecision(16) ;
-            boundfile << std::left << iter                    << '\t'
-                      << std::left << time                    << '\t'
-                      << std::left << bound_mass.bound_geo    << '\t'
-                      << std::left << bound_mass.unbound_geo  << '\t'
-                      << std::left << bound_mass.bound_bern   << '\t'
-                      << std::left << bound_mass.unbound_bern << '\t'
-                      << std::left << bound_mass.in_horizon   << '\n' ;
+            write_mass_row(boundfile, iter, time, bound_mass, false) ;
 
             std::ofstream angmomfile(fpath_angmom.string(), std::ios::app) ;
             write_vector_row(angmomfile, iter, time, angmom) ;
@@ -233,6 +259,29 @@ struct grmhd_diagnostics {
                     write_vector_header(file, "J", {"centre_x", "centre_y", "centre_z"}) ;
                 write_vector_row(file, iter, time, about.J,
                                  {about.centre[0], about.centre[1], about.centre[2]}) ;
+            }
+
+            // The three files of the whole grid again for the matter inside
+            // each radius, with the two totals in the first of them.
+            for ( auto const& sphere : inside ) {
+                auto open = [&] (char const* quantity, bool& is_new) {
+                    auto const path = basedir / ("grmhd_" + std::string(quantity) + "_inside_"
+                                                 + sphere.label + ".dat") ;
+                    is_new = !std::filesystem::exists(path) ;
+                    return std::ofstream(path.string(), std::ios::app) ;
+                } ;
+                bool is_new ;
+                auto massfile = open("bound_mass", is_new) ;
+                if ( is_new ) write_mass_header(massfile, true) ;
+                write_mass_row(massfile, iter, time, sphere.matter.mass, true) ;
+
+                auto jfile = open("angular_momentum", is_new) ;
+                if ( is_new ) write_vector_header(jfile, "J") ;
+                write_vector_row(jfile, iter, time, sphere.matter.J) ;
+
+                auto pfile = open("linear_momentum", is_new) ;
+                if ( is_new ) write_vector_header(pfile, "P") ;
+                write_vector_row(pfile, iter, time, sphere.matter.P) ;
             }
         }
         parallel::mpi_barrier() ;
@@ -260,6 +309,13 @@ struct grmhd_diagnostics {
         matter_vector_t      J ;
     } ;
     std::vector<about_horizon_t> angmom_about {} ; //!< One for each horizon that is found
+    //! The integrals over the matter within `radius` of the coordinate origin.
+    struct inside_radius_t {
+        double             radius ;
+        std::string        label ;  //!< the radius as it appears in the file names
+        matter_integrals_t matter ;
+    } ;
+    std::vector<inside_radius_t> inside {} ; //!< One for each of mhd_diagnostics.integration_radii
     std::filesystem::path basedir ; //!< Where grmhd_angular_momentum_<horizon>.dat go
     //**************************************************************************************************
 } ;

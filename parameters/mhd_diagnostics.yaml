@@ -35,6 +35,24 @@ mhd_diagnostics:
       horizons the apparent-horizon finder currently has are left out; without
       the finder, matter inside a hole is counted as bound or unbound.
 
+  integration_radii:
+    type: list
+    item_type: double
+    range: "(0,*)"
+    default: []
+    description: >
+      Radii of spheres about the coordinate origin inside which the same
+      integrals are taken as over the whole grid, at the cadence of
+      compute_other_diagnostics_every. A cell counts if its centre is within
+      the radius. For every radius R three files are written, named with the
+      radius as it is given here: grmhd_bound_mass_inside_R.dat with the
+      columns of grmhd_bound_mass.dat followed by disk_mass and total_mass,
+      and grmhd_angular_momentum_inside_R.dat and
+      grmhd_linear_momentum_inside_R.dat with the columns of the files for
+      the whole grid. The angular momentum is about the origin; about any
+      other centre c it is J - c x P of the same file pair. Each radius costs
+      one more sweep over the grid per output. Empty, the default, for none.
+
   disk_mass_rho_threshold:
     type: double 
     default: 1e-12 
