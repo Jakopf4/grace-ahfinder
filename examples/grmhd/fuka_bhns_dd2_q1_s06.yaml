@@ -11,9 +11,9 @@
 #   data sheet (com 0.02080, comy -0.06309): the exporter evaluates the data at (x - com, y - comy).
 #
 # This is fuka_bhns_dd2_q1.yaml (Q100.S00) with the data set, the positions, the seed field and the
-# refinement around the wider star changed, with a sixth fixed box (h = 0.25 over the whole orbit), and
-# with the time step and the dissipation of FIL and of the existing GRACE run of Q100.S00
-# (cfl_factor 0.2, eps_diss 0.1).
+# refinement around the wider star changed, with the inner fixed boxes flatter and a sixth one added
+# (h = 0.25 over the whole orbit), and with the time step and the dissipation of FIL and of the
+# existing GRACE run of Q100.S00 (cfl_factor 0.2, eps_diss 0.1).
 #
 # Units G = c = M_sun = 1. The step is dt = 1/40, so 40 steps are 1 M and every "every" below is a
 # round time. The grid is not FIL's: the box is a power of two and the finest spacing 0.125 (FIL: 0.144).
@@ -51,17 +51,25 @@ amr: {
   max_refinement_level: 9,               # h = 0.125
   # Fixed boxes around the origin, where FIL has its third refinement centre. A block is refined when
   # its centre lies in the box; with these numbers every box is filled exactly.
-  # The sixth box is not in the file of Q100.S00: it holds the whole orbit (radius 16.2, plus the finest
-  # level out to 12 or, behind the star, 15 around each object) at h = 0.25, so that only the finest
-  # level moves with the objects. Without it h = 0.25 is one block of edge 4 around each finest region.
+  # The inner boxes are flat, unlike FIL's cubes and the file of Q100.S00:
+  #   - the sixth box, not in the file of Q100.S00, holds the whole orbit at h = 0.25: radius 16.2, plus
+  #     the finest level out to 12 (behind the star 15) around each object, plus one block of edge 4.
+  #     Only the finest level then moves with the objects. Followed through one orbit with the refine
+  #     and coarsen rule at every regrid, it stays within 32 in x and y and below z = 12, a block or
+  #     more inside this box. With the box at +-32 it touched the edge at the start.
+  #   - the blocks for it come from above the orbital plane: h = 0.5 ends at z = 32 and h = 1 at z = 64
+  #     (file of Q100.S00: 48 and 96). Between z = 32 and 48 the cells are 1 instead of 0.5, between
+  #     z = 64 and 96 they are 2 instead of 1; a polar outflow passes through there after the merger.
+  #   4183 blocks at the start, 17.1 million cells (4197 with the heights of Q100.S00 and the box +-32),
+  #   and about 4500 once finest blocks trail behind the two objects.
   n_fmr_boxes: 6,
   fmr_boxes: [
     { target_level_delta: 1, x_min: -512, x_max: 512, y_min: -512, y_max: 512, z_min: 0, z_max: 512 },  # h = 8   (FIL: 9.216 to 512)
     { target_level_delta: 2, x_min: -256, x_max: 256, y_min: -256, y_max: 256, z_min: 0, z_max: 256 },  # h = 4   (FIL: 4.608 to 256)
     { target_level_delta: 3, x_min: -128, x_max: 128, y_min: -128, y_max: 128, z_min: 0, z_max: 128 },  # h = 2   (FIL: 2.304 to 128)
-    { target_level_delta: 4, x_min: -96,  x_max: 96,  y_min: -96,  y_max: 96,  z_min: 0, z_max: 96 },   # h = 1   (FIL: 1.152 to 80)
-    { target_level_delta: 5, x_min: -48,  x_max: 48,  y_min: -48,  y_max: 48,  z_min: 0, z_max: 48 },   # h = 0.5 (FIL: 0.576 to 46)
-    { target_level_delta: 6, x_min: -32,  x_max: 32,  y_min: -32,  y_max: 32,  z_min: 0, z_max: 16 }    # h = 0.25 (FIL: 0.288 within 12 of each object)
+    { target_level_delta: 4, x_min: -96,  x_max: 96,  y_min: -96,  y_max: 96,  z_min: 0, z_max: 64 },   # h = 1   (FIL: 1.152 to 80, in z as well)
+    { target_level_delta: 5, x_min: -48,  x_max: 48,  y_min: -48,  y_max: 48,  z_min: 0, z_max: 32 },   # h = 0.5 (FIL: 0.576 to 46, in z as well)
+    { target_level_delta: 6, x_min: -40,  x_max: 40,  y_min: -40,  y_max: 40,  z_min: 0, z_max: 16 }    # h = 0.25 (FIL: 0.288 within 12 of each object)
   ],
   regrid_at_preinitial: true,
   preinitial_regrid_depth: 2,            # level 8 -> 9 around both objects before the data are imported (one pass does it)
