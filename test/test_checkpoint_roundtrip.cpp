@@ -247,7 +247,17 @@ TEST_CASE("Checkpoint round-trip preserves apparent-horizon state",
     e.prev_centroid              = { 0.2, -0.4, 0.6 };
     e.has_prev_centroid          = true;
 
+    // The surface the fluxes of the next find are differenced against. Without
+    // it the first find after a restart takes a moving horizon as at rest.
+    std::size_t const n_pts = static_cast<std::size_t>(e.surface.n_points());
+    e.flux_prev_points.resize(n_pts);
+    for (std::size_t p = 0; p < n_pts; ++p)
+        e.flux_prev_points[p] = { 1.0 + 0.5 * p, -2.0 - 0.25 * p, 0.125 * p };
+    e.flux_prev_time = 3.25;
+    e.has_flux_prev  = true;
+
     auto const saved_coeffs = e.surface.coefficients();
+    auto const saved_points = e.flux_prev_points;
 
     auto const init_iter = get_iteration();
     cphndl.save_checkpoint();
@@ -263,6 +273,10 @@ TEST_CASE("Checkpoint round-trip preserves apparent-horizon state",
     e.has_prev_centroid    = false;
     e.last_good            = horizon_result_t{};
     e.prev_centroid        = {};
+    e.last                 = horizon_result_t{};
+    e.has_flux_prev        = false;
+    e.flux_prev_time       = 0.0;
+    e.flux_prev_points.clear();
 
     cphndl.load_checkpoint(init_iter);
     parallel::mpi_barrier(sc_MPI_COMM_WORLD);
@@ -287,6 +301,22 @@ TEST_CASE("Checkpoint round-trip preserves apparent-horizon state",
     REQUIRE(e.last_good.irreducible_mass == 0.875);
     REQUIRE(e.has_prev_centroid);
     REQUIRE(e.prev_centroid[1] == -0.4);
+
+    // The horizon counts as found from the first step after the restart, not
+    // from the first find: the matter diagnostics, a tracking detector and the
+    // excision all read `last` in between.
+    REQUIRE(e.last.found);
+    REQUIRE(e.last.centroid[1] == -0.5);
+    REQUIRE(e.last.mean_radius == 1.5);
+
+    REQUIRE(e.has_flux_prev);
+    REQUIRE(e.flux_prev_time == 3.25);
+    REQUIRE(e.flux_prev_points.size() == n_pts);
+    for (std::size_t p = 0; p < n_pts; ++p)
+        for (std::size_t d = 0; d < 3; ++d) {
+            INFO("point " << p << ", component " << d);
+            REQUIRE(e.flux_prev_points[p][d] == saved_points[p][d]);   // bitwise
+        }
 }
 
 //---------------------------------------------------------------------------

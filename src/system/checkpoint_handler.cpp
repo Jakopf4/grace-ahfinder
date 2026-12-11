@@ -1037,6 +1037,9 @@ void checkpoint_handler_impl_t::load_checkpoint(int64_t iter )
             if (nah > 0) { HDF5_CALL(err, H5Gclose(ah_grp)); }
         }
     }
+    // Whichever of the two paths restored the horizons: the matter diagnostics
+    // and the excision see them from the first step, not from the first find.
+    if (ah_mgr.is_active()) ah_mgr.resume_after_restore() ;
 
     // if present, load mid-run B-field injection state
     {
@@ -1188,6 +1191,11 @@ void checkpoint_handler_impl_t::save_horizon_checkpoint(int64_t iter) const
             HDF5_CALL(err, H5Dclose(dset_id)) ;
         }
         {
+            auto const fh = ah_mgr.serialize_flux_history(iah) ;
+            hid_t dset_id = write_doubles((base + "_flux_history").c_str(), fh) ;
+            HDF5_CALL(err, H5Dclose(dset_id)) ;
+        }
+        {
             int const sc[3] = { ah_mgr.horizon_state_code(iah),
                                 ah_mgr.horizon_failure_count(iah),
                                 ah_mgr.horizon_has_existed(iah) ? 1 : 0 } ;
@@ -1318,6 +1326,14 @@ bool checkpoint_handler_impl_t::load_horizon_checkpoint(int64_t iter) const
             hid_t d = read_doubles(base + "_last_good", lg) ;
             HDF5_CALL(err, H5Dclose(d)) ;
             ah_mgr.deserialize_last_good(iah, lg) ;
+        }
+        // Optional: a checkpoint written before the flux history was stored
+        // restores without it, and the first find then says so.
+        if (H5Lexists(file_id, (base + "_flux_history").c_str(), H5P_DEFAULT) > 0) {
+            std::vector<double> fh ;
+            hid_t d = read_doubles(base + "_flux_history", fh) ;
+            HDF5_CALL(err, H5Dclose(d)) ;
+            ah_mgr.deserialize_flux_history(iah, fh) ;
         }
         {
             int sc[3] = {0, 0, 0} ;

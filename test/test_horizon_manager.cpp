@@ -37,6 +37,7 @@
 #include <grace/coordinates/coordinate_systems.hh>
 #include <grace/system/grace_runtime.hh>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <system_error>
@@ -1077,6 +1078,71 @@ TEST_CASE("last_good round-trips through its serialization",
 
     // Leave the horizon as a find leaves it, for the cases that follow.
     REQUIRE(mgr.find_now(i).found);
+}
+
+TEST_CASE("A restart puts back what the last find left for the steps after it",
+          "[horizon_manager]") {
+    // Between two finds the matter diagnostics, a tracking detector and the
+    // excision read `last` and the published spheres. A checkpoint carries
+    // neither, so after a restart they are rebuilt from what it does carry.
+    auto& mgr = horizon_manager::get();
+    int const i = mgr.index_of("AH");
+    auto& e = mgr.get(i);
+
+    REQUIRE(mgr.find_now(i).found);
+    mgr.publish_excision_region();
+    auto const centroid = e.last.centroid;
+    auto const mean_r   = e.last.mean_radius;
+    auto const before   = get_excision_params();
+
+    // The state right after the horizons were read back.
+    auto wipe = [&]() {
+        auto const lg = mgr.serialize_last_good(i);
+        e.last = horizon_result_t{};
+        clear_excision_spheres();
+        mgr.deserialize_last_good(i, lg);
+    };
+
+    wipe();
+    REQUIRE_FALSE(e.last.found);
+    mgr.resume_after_restore();
+
+    REQUIRE(e.last.found);
+    for (int d = 0; d < 3; ++d) REQUIRE(e.last.centroid[d] == centroid[d]);
+    REQUIRE(e.last.mean_radius == mean_r);
+
+    // The same spheres the find published, bit for bit: they are computed from
+    // the surface, the centroid and the previous centroid, all restored.
+    auto const after = get_excision_params();
+    REQUIRE(after.n_ex_spheres == before.n_ex_spheres);
+    for (int s = 0; s < before.n_ex_spheres; ++s)
+        for (int d = 0; d < 4; ++d) {
+            INFO("sphere " << s << ", entry " << d);
+            REQUIRE(after.ex_sphere[s][d] == before.ex_sphere[s][d]);
+        }
+
+    // A horizon whose last search failed was not there at the checkpoint, and
+    // must not come back as found because an older find once succeeded.
+    wipe();
+    e.ever_found = false;
+    mgr.resume_after_restore();
+    REQUIRE_FALSE(e.last.found);
+    REQUIRE(get_excision_params().n_ex_spheres < std::max(before.n_ex_spheres, 1));
+    e.ever_found = true;
+
+    // The flux history is refused unless it fits this horizon's points.
+    REQUIRE(mgr.find_now(i).found);
+    REQUIRE(e.has_flux_prev);
+    auto const history = mgr.serialize_flux_history(i);
+    REQUIRE(history.size() == 2 + 3 * e.flux_prev_points.size());
+    mgr.deserialize_flux_history(i, std::vector<double>(history.begin(), history.end() - 3));
+    REQUIRE_FALSE(e.has_flux_prev);
+    mgr.deserialize_flux_history(i, history);
+    REQUIRE(e.has_flux_prev);
+
+    // Leave the horizon as a find leaves it, for the cases that follow.
+    REQUIRE(mgr.find_now(i).found);
+    mgr.publish_excision_region();
 }
 
 TEST_CASE("The horizon is found with every per-point field retained",

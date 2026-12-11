@@ -133,8 +133,9 @@ struct horizon_entry_t {
     /// Collocation points of the previous successful find and the time it was
     /// made at: the flux integrals difference the surface against them to get
     /// the horizon's coordinate velocity. Only meaningful between consecutive
-    /// finds, so a failed search clears it. Not checkpointed -- the first find
-    /// after a restart has no history and treats the horizon as at rest.
+    /// finds, so a failed search clears it. Checkpointed
+    /// (serialize_flux_history()), so the first find after a restart
+    /// differences against the same surface an uninterrupted run would.
     std::vector<std::array<double,3>> flux_prev_points;
     double                            flux_prev_time = 0.0;
     bool                              has_flux_prev  = false;
@@ -336,6 +337,28 @@ public:
     /// with that field defaulted rather than aborting.
     std::vector<double> serialize_last_good(int i) const;
     void deserialize_last_good(int i, std::vector<double> const& buf);
+
+    /// Flat buffer of the surface the fluxes of the next find are differenced
+    /// against: whether there is one, its time, and its collocation points.
+    ///
+    /// The points cannot be rebuilt from the restored surface. They are the
+    /// ones the solve converged on, and the surface is recentred after that,
+    /// which leaves it where it is but relabels every point.
+    std::vector<double> serialize_flux_history(int i) const;
+    /// A buffer that does not fit this horizon's collocation grid -- or none,
+    /// from a checkpoint written before the history was stored -- leaves the
+    /// horizon without one: its next find treats it as at rest, and says so.
+    void deserialize_flux_history(int i, std::vector<double> const& buf);
+
+    /// Put back what a find leaves behind for the steps up to the next one,
+    /// once every horizon has been restored from a checkpoint: the result the
+    /// matter diagnostics and a tracking detector read, and the excised region.
+    ///
+    /// The pre-loop find is skipped on a restart, so without this the run goes
+    /// up to `find_every` steps with no horizon known to anything but the
+    /// finder itself -- matter inside it counted as outside, nothing excised --
+    /// where an uninterrupted run has both from the find before the checkpoint.
+    void resume_after_restore();
 
 
 private:

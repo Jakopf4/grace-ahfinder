@@ -772,7 +772,8 @@ void horizon_manager_impl_t::compute_fluxes(horizon_entry_t& e) {
     // A horizon that moves through the grid sweeps matter up as well as having
     // it flow in, so the rates need its coordinate velocity. Difference the
     // surface against the previous find; without one -- the first find, the
-    // first after a failure or a restart -- the horizon is taken to be at rest
+    // first after a failure, the first after a restart from a checkpoint that
+    // predates serialize_flux_history() -- the horizon is taken to be at rest
     // for this one sample.
     double const t = grace::runtime::get().time();
     std::vector<std::array<double,3>> velocity;
@@ -1029,6 +1030,48 @@ void horizon_manager_impl_t::deserialize_last_good(int i,
     // gained or lost the link since the checkpoint was written.
     e.has_tracker_at_last_good = !e.co_tracker.empty() && at(13, 0.0) != 0.0;
     e.tracker_at_last_good     = { at(14, 0.0), at(15, 0.0), at(16, 0.0) };
+}
+
+std::vector<double> horizon_manager_impl_t::serialize_flux_history(int i) const {
+    auto const& e = *_horizons[i];
+    std::vector<double> b{ e.has_flux_prev ? 1.0 : 0.0, e.flux_prev_time };
+    if (e.has_flux_prev)
+        for (auto const& x : e.flux_prev_points)
+            b.insert(b.end(), x.begin(), x.end());
+    return b;
+}
+
+void horizon_manager_impl_t::deserialize_flux_history(int i,
+                                                      std::vector<double> const& b)
+{
+    auto& e = *_horizons[i];
+    e.has_flux_prev = false;
+    e.flux_prev_points.clear();
+
+    std::size_t const np = static_cast<std::size_t>(e.surface.n_points());
+    if (b.size() != 2 + 3 * np || b[0] == 0.0) return;
+
+    e.flux_prev_time = b[1];
+    e.flux_prev_points.resize(np);
+    for (std::size_t p = 0; p < np; ++p)
+        for (std::size_t d = 0; d < 3; ++d)
+            e.flux_prev_points[p][d] = b[2 + 3 * p + d];
+    e.has_flux_prev = true;
+}
+
+void horizon_manager_impl_t::resume_after_restore() {
+    for (auto& p : _horizons) {
+        auto& e = *p;
+        // ever_found says the attempt before the checkpoint succeeded, and
+        // last_good is then that attempt's result -- as much of it as is read
+        // between finds: found, the centroid, the radii. The row of the series
+        // is written from `last` only at a find, which replaces it whole.
+        if (e.ever_found && e.has_last_good) e.last = e.last_good;
+    }
+    // From the restored surface, centroid and previous centroid: the same
+    // inputs the find before the checkpoint published from, so the same
+    // spheres.
+    publish_excision_region();
 }
 
 bool horizon_manager_impl_t::deserialize_horizon(int i,
