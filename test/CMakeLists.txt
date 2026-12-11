@@ -67,6 +67,9 @@ spdlog::spdlog )
 # the functions ensure that the correct libraries
 # are linked and keep this file relatively tidy 
 add_mpi_test(parallel_test test_parallel.cc )
+add_mpi_test(checkpoint_schedule_test test_checkpoint_schedule.cc)
+add_test(NAME checkpoint_schedule_test COMMAND mpirun -n 2 ./checkpoint_schedule_test)
+set_tests_properties(checkpoint_schedule_test PROPERTIES LABELS "mpi;io" TIMEOUT 30)
 add_parser_test(parser_test test_parser.cpp )
 add_grace_test(connectivity_test test_connectivities.cpp)
 add_grace_test(sc_wrappers_test test_sc_wrappers.cpp)
