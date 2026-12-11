@@ -109,12 +109,15 @@ system: {
 
 evolution: {
   # FIL: RK3 with dt = 0.2 h on every level (subcycling). GRACE takes one global step, the finest
-  # one: dt = 0.25 x 0.125 = 1/32, 234 240 steps to FIL's end. The existing GRACE run of this binary
+  # one: dt = 0.25 x 0.125 = 1/32, 288 000 steps to the end time. The existing GRACE run of this binary
   # (hunter) used 0.2; 0.25 has not been run yet.
   time_stepper: "rk3",
   cfl_factor: 0.25,
   termination_condition: "time",
-  final_time: 7320.0                     # FIL stopped at t = 7321.19
+  # An upper limit: stop the run by hand once the remnant has settled. The merger time depends on the
+  # resolution. FIL (finest spacing 0.144) had merged well before its end at t = 7321; the existing
+  # GRACE run (0.125) merged near t = 7800 and went on to t = 8622.
+  final_time: 9000.0
 }
 
 grmhd: {
